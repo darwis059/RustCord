@@ -1,0 +1,43 @@
+name: Windows Portable
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+
+      - name: Build RustCord
+        run: cargo +stable build --locked --release -p rustcord --target x86_64-pc-windows-msvc
+
+      - name: Stage portable files
+        run: |
+          New-Item -ItemType Directory -Path portable | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/rustcord.exe -Destination portable
+          Copy-Item LICENSE,THIRD_PARTY_NOTICES.md -Destination portable
+          $exe = Get-Item portable/rustcord.exe
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content portable/rustcord.exe.sha256 -Encoding ascii -Value "$hash  rustcord.exe"
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: RustCord-windows-x64-portable
+          path: portable/
+          if-no-files-found: error
