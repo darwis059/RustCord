@@ -2451,10 +2451,12 @@ impl RustCord {
                 self.update_confirm = true;
                 return;
             }
-            // The captcha dialog with hCaptcha's public test key (it passes without a
-            // puzzle); nothing is sent to Discord.
-            "captcha" => {
-                let challenge = crate::captcha_view::Challenge { sitekey: "10000000-ffff-ffff-ffff-000000000001".into(), rqdata: None, rqtoken: None, session_id: None };
+            // The captcha dialog with hCaptcha's or Cloudflare Turnstile's public test
+            // key (they pass without a puzzle); nothing is sent to Discord.
+            "captcha" | "captcha-turnstile" => {
+                use crate::captcha_view::{Challenge, Service};
+                let (service, sitekey) = if dev == "captcha" { (Service::HCaptcha, "10000000-ffff-ffff-ffff-000000000001") } else { (Service::Turnstile, "1x00000000000000000000AA") };
+                let challenge = Challenge { service, sitekey: sitekey.into(), rqdata: None, rqtoken: None, session_id: None };
                 self.captcha = Some(CaptchaPrompt { msg: Default::default(), friend: None, friend_stranger: false, friend_name: None, server: None, challenge, view: None, rect: None, error: None });
                 return;
             }
@@ -3174,6 +3176,10 @@ impl RustCord {
         if self.new_since.is_some_and(|n| n.channel == channel) {
             self.new_since = None;
         }
+        // The chat goes down to it (see `message_list`), and doesn't come back up here later.
+        let until = self.ctx.input(|i| i.time) + 1.0;
+        self.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("sent_to_bottom", channel.0)), until));
+        self.scroll_marks.borrow_mut().remove(&channel);
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFFF;
         let nonce = Id(Id::from_timestamp_ms(now_ms()).0 | n);
@@ -3706,7 +3712,7 @@ impl Perf {
 }
 
 /// A message Discord challenged with a captcha: the message, the challenge, and the
-/// webview showing hCaptcha's widget once the dialog has a place for it.
+/// webview showing the captcha widget once the dialog has a place for it.
 pub struct CaptchaPrompt {
     pub msg: discord::model::OutgoingMessage,
     /// Set when the challenge was for a friend request to this person, not a message.
@@ -3738,7 +3744,7 @@ impl RustCord {
         }
     }
 
-    /// The captcha dialog (Discord's "Wait! Are you human?"): hCaptcha's widget for the
+    /// The captcha dialog (Discord's "Wait! Are you human?"): the captcha widget for the
     /// person to solve, then the message is sent again with the widget's answer.
     fn manage_captcha(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.captcha.is_none() {
@@ -3809,7 +3815,7 @@ impl RustCord {
                 view.hide();
             }
             log::info!("captcha: solved ({} characters); sending the message again", key.len());
-            if crate::diagnostics::dev_var("RUSTCORD_DEV_VIEW").as_deref() == Ok("captcha") {
+            if matches!(crate::diagnostics::dev_var("RUSTCORD_DEV_VIEW").as_deref(), Ok("captcha" | "captcha-turnstile")) {
                 self.toast("Captcha solved (test).", false);
                 return;
             }

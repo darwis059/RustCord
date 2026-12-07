@@ -358,7 +358,7 @@ fn questions(ui: &mut Ui, t: &Theme, g: Id, list: &mut Vec<Question>) {
                 let kind = QUESTION_KINDS.iter().find(|(k, _)| *k == q.kind).map_or("Short Answer", |(_, name)| *name);
                 combo(ui, &format!("ss_question_kind_{i}"), 180.0, WidgetText::from(kind), |ui| {
                     for (k, name) in QUESTION_KINDS {
-                        if ui.selectable_label(q.kind == k, name).clicked() {
+                        if crate::ui::select::option(ui, q.kind == k, name).clicked() {
                             q.kind = k.to_string();
                         }
                     }
@@ -794,7 +794,7 @@ impl RustCord {
         ui.add_enabled_ui(!busy, |ui| {
             combo(ui, "ss_community_locale", 320.0, WidgetText::from(shown), |ui| {
                 for &(l, name) in LOCALES {
-                    if ui.selectable_label(l == locale, name).clicked() && l != locale {
+                    if crate::ui::select::option(ui, l == locale, name).clicked() && l != locale {
                         patch_guild(acts, g, json!({ "preferred_locale": l }));
                     }
                 }
@@ -898,12 +898,12 @@ fn pick_channel(ui: &mut Ui, t: &Theme, id: &str, value: &mut Option<Id>, option
     };
     combo(ui, id, w, selected, |ui| {
         if let Some(label) = create {
-            if ui.selectable_label(*value == Some(CREATE), label).clicked() {
+            if crate::ui::select::option(ui, *value == Some(CREATE), label).clicked() {
                 *value = Some(CREATE);
             }
         }
         for o in options {
-            if ui.selectable_label(*value == Some(o.id), chan_job(t, o, false)).clicked() {
+            if crate::ui::select::option(ui, *value == Some(o.id), chan_job(t, o, false)).clicked() {
                 *value = Some(o.id);
             }
         }

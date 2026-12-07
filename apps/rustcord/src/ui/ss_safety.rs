@@ -557,13 +557,13 @@ impl RustCord {
                     None => "All Users".to_string(),
                 };
                 combo(ui, "ss_audit_user", 220.0, WidgetText::from(shown), |ui| {
-                    if ui.selectable_label(st.user.is_none(), "All Users").clicked() {
+                    if crate::ui::select::option(ui, st.user.is_none(), "All Users").clicked() {
                         st.user = None;
                         changed = true;
                     }
                     for u in users {
                         let Some(id) = vid(u, "id") else { continue };
-                        if ui.selectable_label(st.user == Some(id), user_label(u)).clicked() {
+                        if crate::ui::select::option(ui, st.user == Some(id), user_label(u)).clicked() {
                             st.user = Some(id);
                             changed = true;
                         }
@@ -574,12 +574,12 @@ impl RustCord {
                 section(ui, t, "FILTER BY ACTION");
                 let shown = st.action.and_then(|a| ACTIONS.iter().find(|(n, _)| *n == a)).map_or("All Actions", |(_, l)| *l);
                 combo(ui, "ss_audit_action", 220.0, WidgetText::from(shown), |ui| {
-                    if ui.selectable_label(st.action.is_none(), "All Actions").clicked() {
+                    if crate::ui::select::option(ui, st.action.is_none(), "All Actions").clicked() {
                         st.action = None;
                         changed = true;
                     }
                     for &(n, label) in ACTIONS {
-                        if ui.selectable_label(st.action == Some(n), label).clicked() {
+                        if crate::ui::select::option(ui, st.action == Some(n), label).clicked() {
                             st.action = Some(n);
                             changed = true;
                         }
@@ -1447,7 +1447,7 @@ impl RustCord {
                 let shown = TIMEOUTS.iter().find(|(s, _)| *s == d.timeout_secs).map_or_else(|| span_words(d.timeout_secs as i64), |(_, l)| l.to_string());
                 combo(ui, "ss_rule_timeout", 200.0, WidgetText::from(shown), |ui| {
                     for &(secs, label) in TIMEOUTS {
-                        if ui.selectable_label(d.timeout_secs == secs, label).clicked() {
+                        if crate::ui::select::option(ui, d.timeout_secs == secs, label).clicked() {
                             d.timeout_secs = secs;
                         }
                     }
@@ -1466,7 +1466,7 @@ impl RustCord {
         let mut add = None;
         combo(ui, "ss_rule_add_role", 220.0, WidgetText::from("Add a role"), |ui| {
             for r in roles.iter().filter(|r| !d.exempt_roles.contains(&r.id)) {
-                if ui.selectable_label(false, &r.name).clicked() {
+                if crate::ui::select::option(ui, false, &r.name).clicked() {
                     add = Some(r.id);
                 }
             }
@@ -1482,7 +1482,7 @@ impl RustCord {
         let mut add = None;
         combo(ui, "ss_rule_add_channel", 220.0, WidgetText::from("Add a channel"), |ui| {
             for c in channels.iter().filter(|c| !d.exempt_channels.contains(&c.id)) {
-                if ui.selectable_label(false, &c.name).clicked() {
+                if crate::ui::select::option(ui, false, &c.name).clicked() {
                     add = Some(c.id);
                 }
             }

@@ -13,7 +13,7 @@ use super::{paint_avatar, toggle_switch};
 use crate::app::{RustCord, SettingsTab};
 use crate::style::{bold, icon, icon_font, overlay, Theme};
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Button, CollapsingHeader, Color32, ComboBox, FontId, Frame, Grid, Key, Layout, Margin, Order, Rect, RichText,
+    self, pos2, vec2, Align, Align2, Button, CollapsingHeader, Color32, FontId, Frame, Grid, Key, Layout, Margin, Order, Rect, RichText,
     ScrollArea, Sense, Slider, Stroke, TextEdit, Ui,
 };
 use discord::model::Id;
@@ -107,9 +107,9 @@ fn setting_widget(ui: &mut Ui, t: &Theme, salt: usize, def: &SettingDef, current
             let cur_label = options.iter().find(|(v, _)| *v == cur).map(|(_, l)| *l).unwrap_or(cur.as_str());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(def.label).color(t.header_primary));
-                ComboBox::from_id_salt(("setting", salt, def.key)).selected_text(cur_label).show_ui(ui, |ui| {
+                crate::ui::select::Select::from_id_salt(("setting", salt, def.key)).width(220.0).selected_text(cur_label).show_ui(ui, |ui| {
                     for (value, label) in options.iter() {
-                        if ui.selectable_label(cur == *value, *label).clicked() {
+                        if crate::ui::select::option(ui, cur == *value, *label).clicked() {
                             out = Some(SettingValue::Text(value.to_string()));
                         }
                     }
@@ -457,10 +457,9 @@ fn choice_row(ui: &mut Ui, t: &Theme, id: &str, title: &str, desc: &str, options
         let w = ui.available_width() - 236.0;
         row_text(ui, t, title, desc, w, false);
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            ui.spacing_mut().button_padding = vec2(12.0, 8.0);
-            ComboBox::from_id_salt(("settings_choice", id)).width(196.0).selected_text(RichText::new(options.get(current).copied().unwrap_or("")).size(14.0).color(t.text_normal)).show_ui(ui, |ui| {
+            crate::ui::select::Select::from_id_salt(("settings_choice", id)).width(196.0).selected_text(options.get(current).copied().unwrap_or("")).show_ui(ui, |ui| {
                 for (i, o) in options.iter().enumerate() {
-                    if ui.selectable_label(i == current, *o).clicked() && i != current {
+                    if crate::ui::select::option(ui, i == current, *o).clicked() && i != current {
                         pick = Some(i);
                     }
                 }
@@ -2850,9 +2849,9 @@ impl RustCord {
             let mut pick = None;
             ui.scope(|ui| {
                 ui.spacing_mut().button_padding = vec2(12.0, 10.0);
-                ComboBox::from_id_salt("settings_locale").width(ui.available_width()).selected_text(RichText::new(label).size(16.0)).show_ui(ui, |ui| {
+                crate::ui::select::Select::from_id_salt("settings_locale").width(ui.available_width()).selected_text(RichText::new(label).size(16.0)).show_ui(ui, |ui| {
                     for (k, l) in LOCALES {
-                        if ui.selectable_label(*k == current, *l).clicked() {
+                        if crate::ui::select::option(ui, *k == current, *l).clicked() {
                             pick = Some(k.to_string());
                         }
                     }
@@ -3259,24 +3258,15 @@ impl RustCord {
                     field_label(ui, t, if input { "Microphone" } else { "Speaker" });
                     let label = self.voice_ui.device_label(input);
                     let choices = self.voice_ui.device_choices(input);
-                    ui.scope(|ui| {
-                        let w = &mut ui.visuals_mut().widgets;
-                        for s in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-                            s.rounding = egui::Rounding::same(8.0);
+                    crate::ui::select::Select::from_id_salt(("voice_device", input)).width(col).selected_text(label).show_ui(ui, |ui| {
+                        for c in choices {
+                            if crate::ui::select::option(ui, c.selected, c.label).clicked() && !c.selected {
+                                picked = Some((input, c.id, c.name));
+                            }
                         }
-                        w.inactive.bg_stroke = Stroke::new(1.0_f32, t.border_subtle);
-                        ui.spacing_mut().button_padding = vec2(12.0, 9.0);
-                        ComboBox::from_id_salt(("voice_device", input)).width(col).truncate().selected_text(RichText::new(label).size(14.0).color(t.text_normal)).show_ui(ui, |ui| {
-                            ui.set_min_width(col);
-                            for c in choices {
-                                if ui.selectable_label(c.selected, c.label).clicked() && !c.selected {
-                                    picked = Some((input, c.id, c.name));
-                                }
-                            }
-                            if self.voice_ui.devices.is_none() {
-                                ui.label(RichText::new("Looking for devices…").size(13.0).color(t.text_muted));
-                            }
-                        });
+                        if self.voice_ui.devices.is_none() {
+                            crate::ui::select::note(ui, "Looking for devices…");
+                        }
                     });
                     ui.add_space(18.0);
                     field_label(ui, t, if input { "Microphone Volume" } else { "Speaker Volume" });
