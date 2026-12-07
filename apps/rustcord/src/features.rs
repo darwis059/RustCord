@@ -13,6 +13,8 @@ pub struct PinConfirm {
     pub message: discord::model::Message,
     /// Pin it (true) or remove the pin.
     pub pin: bool,
+    /// Discord's "Delete Message" question instead (same card).
+    pub delete: bool,
 }
 
 const MAX_UPLOADS: usize = 10;
@@ -389,6 +391,9 @@ pub struct LocalPrefs {
     pub theme_color: Option<String>,
     /// Underline misspelled words in the message box (Discord's "Spellcheck").
     pub spellcheck: bool,
+    /// Self mute / deafen, kept across restarts like Discord's client.
+    pub self_mute: bool,
+    pub self_deaf: bool,
     /// Tell the RustCord registry you use RustCord (the RustCord badge on
     /// your profile, as other RustCord users see it).
     pub share_rustcord: bool,
@@ -399,6 +404,14 @@ pub struct LocalPrefs {
     /// had it off as `close_to_tray`; a new name, so the default reaches
     /// everyone that file already says "off" for.)
     pub minimize_to_tray: bool,
+    /// Windows' own title bar and frame instead of RustCord's (Windows).
+    /// None until chosen: RustCord's, unless the start-up check found the
+    /// graphics driver drawing the frameless window out of place (see
+    /// window_frame.rs), which makes it Some(true).
+    pub windows_title_bar: Option<bool>,
+    /// The graphics driver ("renderer, OpenGL version") last seen drawing the
+    /// frameless window in place: no check while it stays the same.
+    pub frame_checked: String,
     // ---- Notifications ----
     /// Windows notifications for DMs and mentions while you're elsewhere.
     pub desktop_notifications: bool,
@@ -520,10 +533,14 @@ impl Default for LocalPrefs {
     fn default() -> Self {
         Self { zoom: 1.0, reduced_motion: false, hour24: false, sidebar_width: crate::ui::SIDEBAR_DEFAULT, theme_color: None,
             spellcheck: true,
+            self_mute: false,
+            self_deaf: false,
             // Off until switched on: it contacts RustCord's own server.
             share_rustcord: false,
             skin_tone: 0,
             minimize_to_tray: true,
+            windows_title_bar: None,
+            frame_checked: String::new(),
             desktop_notifications: true,
             unread_badge: true,
             sound_message: true,
@@ -596,6 +613,20 @@ pub fn load_prefs(dir: Option<&Path>) -> LocalPrefs {
         *seen = Some(v);
     }
     prefs
+}
+
+/// The saved "Use Windows' Title Bar", read before the window is made (the
+/// rest of the preferences are read later, with the app).
+pub fn windows_title_bar(dir: Option<&Path>) -> bool {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Saved {
+        windows_title_bar: Option<bool>,
+    }
+    dir.and_then(|d| std::fs::read_to_string(d.join("prefs.json")).ok())
+        .and_then(|s| serde_json::from_str::<Saved>(&s).ok())
+        .and_then(|s| s.windows_title_bar)
+        .unwrap_or(false)
 }
 
 pub fn save_prefs(dir: Option<&Path>, prefs: &LocalPrefs) {
@@ -686,6 +717,14 @@ pub fn apply_zoom(ctx: &egui::Context, zoom: f32) {
     if (ctx.zoom_factor() - zoom).abs() > 0.001 {
         ctx.set_zoom_factor(zoom);
     }
+}
+
+/// The zoom keys are RustCord's alone (`ui::shortcuts`), which keeps each
+/// zoom in prefs.json. egui's own keyboard zoom also took the ones RustCord
+/// leaves alone, with Alt held (AltGr, Ctrl + Alt): that zoom showed, also
+/// in Settings, and was gone at the next start.
+pub fn own_zoom_keys(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }
 
 pub fn apply_prefs(prefs: &LocalPrefs) {
@@ -831,8 +870,17 @@ impl RustCord {
                     PickedEmoji::Unicode(e) => e.clone(),
                     PickedEmoji::Custom { id, name, animated } => format!("<{}:{name}:{id}>", if *animated { "a" } else { "" }),
                 };
+                // At the message box's caret, which moves past it, as in Discord
+                // (at the end when the box has no caret yet).
+                let (ctx, id) = (self.ctx.clone(), egui::Id::new(("composer", channel.0)));
+                let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
                 let draft = self.drafts.entry(*channel).or_default();
-                draft.push_str(&text);
+                let len = draft.chars().count();
+                let at = st.cursor.char_range().map_or(len, |r| r.primary.index.min(len));
+                let byte = draft.char_indices().nth(at).map_or(draft.len(), |(b, _)| b);
+                draft.insert_str(byte, &text);
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at + text.chars().count()))));
+                st.store(&ctx, id);
             }
         }
         if let PickedEmoji::Unicode(e) = &picked {
@@ -1101,7 +1149,17 @@ impl RustCord {
         if self.ctx.input(|i| i.modifiers.shift) {
             self.set_pinned(message.channel_id, message.id, pin);
         } else {
-            self.pin_confirm = Some(PinConfirm { message, pin });
+            self.pin_confirm = Some(PinConfirm { message, pin, delete: false });
+        }
+    }
+
+    /// Delete `message` once you've confirmed it, like Discord — or at once
+    /// with Shift held (or when it never reached Discord).
+    pub fn ask_delete(&mut self, message: discord::model::Message) {
+        if self.ctx.input(|i| i.modifiers.shift) || message.meta.failed || message.meta.pending {
+            self.delete_message(message.channel_id, message.id);
+        } else {
+            self.pin_confirm = Some(PinConfirm { message, pin: false, delete: true });
         }
     }
 
@@ -1451,10 +1509,11 @@ impl RustCord {
         }
     }
 
-    /// Files dropped onto the window go to the current channel.
+    /// Files dropped onto the window go to the current channel (a bot's
+    /// form, while open, takes them instead).
     pub fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if dropped.is_empty() {
+        if dropped.is_empty() || self.bot_modal.is_some() {
             return;
         }
         let Some(channel) = self.current_channel else { return };
@@ -1598,6 +1657,18 @@ mod tests {
         let now = json!({ "zoom": 1.2, "sidebar_width": 340.0 });
         let disk = json!({ "zoom": 1.1, "sidebar_width": 312.0 });
         assert_eq!(merge_changed(Some(disk), Some(&seen), &now), json!({ "zoom": 1.1, "sidebar_width": 340.0 }));
+    }
+
+    #[test]
+    fn prefs_mute_old_file_defaults_false_and_roundtrips() {
+        let old: super::LocalPrefs = serde_json::from_str(r#"{"zoom":1.1}"#).unwrap();
+        assert!(!old.self_mute && !old.self_deaf);
+        let dir = std::env::temp_dir().join(format!("rustcord-prefs-mute-{}", std::process::id()));
+        let prefs = super::LocalPrefs { self_mute: true, self_deaf: true, ..Default::default() };
+        super::save_prefs(Some(&dir), &prefs);
+        let back = super::load_prefs(Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(back.self_mute && back.self_deaf);
     }
 
     #[test]

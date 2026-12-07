@@ -1342,7 +1342,7 @@ impl RustCord {
             // shows); it opens the full profile at the note.
             let note = Rect::from_min_size(pos2(beside, name_rect.center().y - 12.0), vec2(24.0, 24.0));
             let on_card = ui.ctx().pointer_hover_pos().is_some_and(|p| ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()));
-            if small && !is_me && !user.bot && note.right() <= name_rect.right() && on_card {
+            if small && !is_me && !user.bot && note.right() <= name_rect.right() && on_card && !self.prefs.streaming_hides(|p| p.streamer_hide_personal) {
                 let written = match self.api_results.get(&format!("note:{}", user.id)) {
                     Some(Ok(v)) => v["note"].as_str().filter(|n| !n.is_empty()).map(str::to_string),
                     _ => None,
@@ -1751,7 +1751,7 @@ impl RustCord {
             // What they're doing right now (Discord's popout shows the first
             // activity: a song with its progress, a game…).
             if expandable {
-                let acts = self.store.presences.get(&user.id).map(|p| p.activities.iter().filter(|a| a.kind != 4).cloned().collect::<Vec<_>>()).unwrap_or_default();
+                let acts = self.store.activities_of(user.id).iter().filter(|a| a.kind != 4).cloned().collect::<Vec<_>>();
                 if let Some(a) = acts.first() {
                     ui.add_space(10.0);
                     out.listen_along |= self.activity_card(ui, a, user.id, true);
@@ -1854,6 +1854,7 @@ impl RustCord {
                     let pill = |ui: &mut Ui, text: &str, tip: &str| -> bool {
                         let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), subtle(t));
                         let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 16.0, 24.0), Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let fill = if resp.hovered() { overlay(0.12) } else { Color32::TRANSPARENT };
                         ui.painter().rect(rect.shrink(0.5), 8.0, fill, Stroke::new(1.0_f32, edge));
                         ui.painter().galley(pos2(rect.left() + 7.0, rect.center().y - galley.size().y / 2.0), galley, subtle(t));
@@ -2257,6 +2258,7 @@ impl RustCord {
             }
         } else if out.edit_profile {
             self.profile = None;
+            self.settings_tab = crate::app::SettingsTab::Profiles;
             self.settings_open = true;
         } else if !menu_open && self.profile_more.is_none() && ((area.response.clicked_elsewhere() && ctx.cumulative_pass_nr() > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape))) {
             self.profile = None;
@@ -2916,6 +2918,8 @@ impl RustCord {
             self.open_custom_status_dialog();
         } else if out.edit_profile {
             self.account_menu = None;
+            // Straight to Profiles, as Discord's Edit Profile does.
+            self.settings_tab = crate::app::SettingsTab::Profiles;
             self.settings_open = true;
         } else if (clicked_outside && ctx.cumulative_pass_nr() > opened + 1) || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.account_menu = None;
@@ -3147,7 +3151,9 @@ impl RustCord {
                     Frame::none().inner_margin(Margin { left: 32.0, right: 24.0, top: 0.0, bottom: 32.0 }).show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         let accounts = profile.as_ref().map(|p| p.connected_accounts.clone()).unwrap_or_default();
-                        if !accounts.is_empty() || is_me {
+                        // (Your own connected accounts are hidden by Streamer Mode, as its setting says.)
+                        let hide_mine = is_me && self.prefs.streaming_hides(|p| p.streamer_hide_personal);
+                        if (!accounts.is_empty() || is_me) && !hide_mine {
                             ui.add_space(24.0);
                             heading(ui, &ct, "Connections");
                             ui.add_space(12.0);
@@ -3167,7 +3173,8 @@ impl RustCord {
                                 }
                             }
                         }
-                        if !is_me {
+                        // Streamer Mode's "personal information" covers your notes.
+                        if !is_me && !self.prefs.streaming_hides(|p| p.streamer_hide_personal) {
                             if let Some(note) = self.note_section(ui, &ct, &user, guild) {
                                 out.note = Some(note);
                             }
@@ -3310,7 +3317,7 @@ impl RustCord {
                         }
                     }
                     _ => {
-                        let acts: Vec<discord::model::Activity> = self.store.presences.get(&user.id).map(|p| p.activities.iter().filter(|a| a.kind != 4).cloned().collect()).unwrap_or_default();
+                        let acts: Vec<discord::model::Activity> = self.store.activities_of(user.id).iter().filter(|a| a.kind != 4).cloned().collect();
                         let recent: Vec<serde_json::Value> = match self.api_results.get(&format!("outbox:{}", user.id)) {
                             Some(Ok(v)) => v["entries"].as_array().cloned().unwrap_or_default(),
                             _ => Vec::new(),
@@ -3871,6 +3878,16 @@ impl RustCord {
         }
     }
 
+    /// Open the quick switcher, remembering the frame: the click or key that
+    /// opened it is not a click outside it.
+    pub fn open_switcher(&mut self, ctx: &egui::Context) {
+        // (Read before `data_mut`: asking the context for anything inside its
+        // closure waits on the lock that closure holds, and froze RustCord.)
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("switcher_opened"), pass));
+        self.switcher = Some(String::new());
+    }
+
     pub fn switcher_ui(&mut self, ctx: &egui::Context) {
         let Some(mut query) = self.switcher.take() else { return };
         let t = self.theme.clone();
@@ -3908,9 +3925,12 @@ impl RustCord {
         egui::Window::new("switcher")
             .title_bar(false)
             .collapsible(false)
-            .resizable(false)
+            // As tall as its results (a fixed height of 0 squeezed the list
+            // to two rows).
+            .auto_sized()
+            .min_width(560.0)
+            .max_width(560.0)
             .anchor(Align2::CENTER_TOP, vec2(0.0, 90.0))
-            .fixed_size([560.0, 0.0])
             .frame(Frame::window(&ctx.style()).fill(t.bg_secondary).inner_margin(16.0).rounding(8.0))
             .show(ctx, |ui| {
                 ui.label(bold("Search for servers, channels or DMs").size(13.0).color(t.header_secondary));

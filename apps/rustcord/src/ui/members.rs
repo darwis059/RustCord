@@ -42,6 +42,12 @@ impl RustCord {
         };
 
         let list = self.store.member_lists.get(&(gid, list_id));
+        let show_member_count = self.rencord.enabled("MemberCount").is_some_and(|e| e.settings.bool("memberList"));
+        let platform_cfg = self
+            .rencord
+            .enabled("PlatformIndicators")
+            .filter(|e| e.settings.bool("list"))
+            .map(|e| e.settings.bool("colorMobileIndicator"));
         let crowned = self.store.crowned_owner(gid);
         let mut open: Option<(User, egui::Pos2)> = None;
         // Right-click: the member menu (moderation.rs).
@@ -58,6 +64,32 @@ impl RustCord {
                 });
                 return;
             };
+            if show_member_count {
+                let online = list.online_count as u64;
+                let total = Some(list.member_count as u64)
+                    .filter(|n| *n > 0)
+                    .or_else(|| self.store.guilds.get(&gid).and_then(|g| g.guild.member_count))
+                    .unwrap_or(0);
+                if total > 0 {
+                    ui.add_space(10.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                    let p = ui.painter_at(r.with_max_x(r.right() - 8.0));
+                    let mut cx = r.left() + 16.0;
+                    let cy = r.center().y;
+                    if online > 0 {
+                        p.circle_filled(pos2(cx + 3.5, cy), 3.5, super::status_color("online"));
+                        cx += 10.0;
+                        let g = p.layout_no_wrap(format!("{} Online", super::popups::group_digits(online)), crate::style::medium(12.0), t.text_muted);
+                        let w = g.size().x;
+                        p.galley(pos2(cx, cy - g.size().y / 2.0), g, t.text_muted);
+                        cx += w + 10.0;
+                    }
+                    p.circle_filled(pos2(cx + 3.5, cy), 3.5, t.text_muted);
+                    cx += 10.0;
+                    let g = p.layout_no_wrap(format!("{} Members", super::popups::group_digits(total)), crate::style::medium(12.0), t.text_muted);
+                    p.galley(pos2(cx, cy - g.size().y / 2.0), g, t.text_muted);
+                }
+            }
             let mut offline = false;
             for item in list.items.iter() {
                 match item {
@@ -141,6 +173,10 @@ impl RustCord {
                                 let date = chrono::DateTime::parse_from_rfc3339(since).map(|d| super::popups::long_date(d.timestamp_millis() as u64)).unwrap_or_default();
                                 resp.clone().on_hover_text(format!("Server boosting since {date}"));
                             }
+                            x = gem.right();
+                        }
+                        if let Some(color_by_status) = platform_cfg {
+                            super::paint_platform_indicators(ui, &painter, x + 5.0, y, &presence.client_status, color_by_status, t.text_muted, &resp);
                         }
                         if let Some(sub) = &sub {
                             sub.paint(ui, &painter, pos2(av.right() + 12.0, inner.center().y + 9.0), t.text_muted);
@@ -508,7 +544,9 @@ impl RustCord {
             Some(c) if c.guild_id.is_some() => format!("#{}", Store::channel_label(c)),
             _ => "this conversation".into(),
         };
-        let (title, subtitle, ok_label, ok_fill) = if pc.pin {
+        let (title, subtitle, ok_label, ok_fill) = if pc.delete {
+            ("Delete Message", "Are you sure you want to delete this message?".to_string(), "Delete", Color32::from_rgb(210, 45, 57))
+        } else if pc.pin {
             (
                 "Pin It. Pin It Good.",
                 format!("Hey, just double-checking that you want to pin this message to {place} for posterity and greatness?"),
@@ -601,7 +639,11 @@ impl RustCord {
         }
         if confirm {
             ctx.memory_mut(|mem| mem.surrender_focus(ok_id));
-            self.set_pinned(m.channel_id, m.id, pc.pin);
+            if pc.delete {
+                self.delete_message(m.channel_id, m.id);
+            } else {
+                self.set_pinned(m.channel_id, m.id, pc.pin);
+            }
         } else if cancel {
             ctx.memory_mut(|mem| mem.surrender_focus(ok_id));
         } else {
@@ -622,7 +664,8 @@ impl RustCord {
         let t = self.theme.clone();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut actions = Vec::new();
-        let mut goto: Option<Id> = None;
+        // (channel, the mention to jump to)
+        let mut goto: Option<(Id, Id)> = None;
         let brand = Color32::from_rgb(0x94, 0x9c, 0xf7);
         let area = egui::Area::new(egui::Id::new("inbox_popout"))
             .order(Order::Foreground)
@@ -681,7 +724,7 @@ impl RustCord {
                                             let group = &list[i..i + n];
                                             i += n;
                                             if self.inbox_card(ui, &t, group, &mut actions) {
-                                                goto = Some(ch_id);
+                                                goto = Some((ch_id, group[0].id));
                                             }
                                             ui.add_space(16.0);
                                         }
@@ -697,10 +740,9 @@ impl RustCord {
         if area.response.clicked_elsewhere() && self.inbox_opened_frame + 1 < ctx.cumulative_pass_nr() {
             close = true;
         }
-        if let Some(c) = goto {
-            let guild = self.store.channels.get(&c).and_then(|c| c.guild_id);
-            self.current_guild = guild;
-            self.select_channel(Some(c));
+        if let Some((c, msg)) = goto {
+            // To the mention itself, as Discord's Jump does.
+            self.jump_to(c, msg);
             close = true;
         }
         if close {

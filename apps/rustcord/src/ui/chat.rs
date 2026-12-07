@@ -206,6 +206,12 @@ fn is_regular(m: &Message) -> bool {
     matches!(m.kind, 0 | 19)
 }
 
+/// Discord offers Edit only on your own text messages: not on system messages
+/// ("started a call"), forwards or polls.
+fn editable(m: &Message) -> bool {
+    is_regular(m) && !m.is_forward() && m.poll.is_none()
+}
+
 /// Width of an emoji picture in the message box.
 const COMPOSER_EMOJI: f32 = 22.0;
 
@@ -532,12 +538,17 @@ fn mention_chip(ui: &mut Ui, t: &crate::style::Theme, text: String, size: f32, r
 /// @everyone): those don't light up or show a hand.
 fn mention_chip_with(ui: &mut Ui, t: &crate::style::Theme, glyph: Option<&str>, text: String, size: f32, role: Option<Color32>, interactive: bool) -> Response {
     let fg = role.unwrap_or(if t.gradient.is_some() { Color32::from_rgb(187, 200, 255) } else { Color32::from_rgb(169, 187, 255) });
-    let galley = ui.painter().layout_no_wrap(text, crate::style::medium(size), fg);
+    let font = crate::style::medium(size);
+    let galley = ui.painter().layout_no_wrap(text.clone(), font.clone(), fg);
+    // A channel's name is drawn as the channel list draws it: its emoji as
+    // pictures and its "┃" / "」" separators the way Discord shows them.
+    // (Measured with a painter that draws nothing.)
+    let text_w = if glyph.is_some() { super::paint_text_emoji(ui, &ui.painter().with_clip_rect(Rect::NOTHING), Pos2::ZERO, &text, font.clone(), fg).width() } else { galley.size().x };
     // Discord's channel icon: 1 em wide, a little gap before the name.
     let icon_w = if glyph.is_some() { size + 2.0 } else { 0.0 };
     // (In 14 px text the chip stays inside the 18 px line.)
     let h = if size < text_px() { galley.size().y.min((size * 9.0 / 7.0).round()) } else { galley.size().y };
-    let (rect, resp) = ui.allocate_exact_size(vec2(icon_w + galley.size().x + 4.0, h), if interactive { Sense::click() } else { Sense::hover() });
+    let (rect, resp) = ui.allocate_exact_size(vec2(icon_w + text_w + 4.0, h), if interactive { Sense::click() } else { Sense::hover() });
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = interactive && resp.hovered();
     let a = |c: Color32, alpha: f32| crate::style::rgba(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8);
@@ -549,8 +560,10 @@ fn mention_chip_with(ui: &mut Ui, t: &crate::style::Theme, glyph: Option<&str>, 
     ui.painter().rect_filled(rect, 3.0, bg);
     if let Some(g) = glyph {
         ui.painter().text(pos2(rect.left() + 2.0 + size / 2.0, rect.center().y), Align2::CENTER_CENTER, g, icon_font(size * 0.9), fg);
+        super::paint_text_emoji(ui, ui.painter(), pos2(rect.left() + 2.0 + icon_w, rect.center().y), &text, font, fg);
+    } else {
+        ui.painter().galley_with_override_text_color(pos2(rect.left() + 2.0 + icon_w, rect.center().y - galley.size().y / 2.0), galley, fg);
     }
-    ui.painter().galley_with_override_text_color(pos2(rect.left() + 2.0 + icon_w, rect.center().y - galley.size().y / 2.0), galley, fg);
     if interactive {
         resp.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -1654,7 +1667,12 @@ impl RustCord {
         // Messages you missed: the first gets the red NEW line (as does a
         // "Mark Unread" spot), and the blue bar counts them.
         let new_since = self.new_since.filter(|n| n.channel == ch);
-        let first_new = new_since.and_then(|n| cm.list.iter().find(|m| m.id > n.last_read && Some(m.author.id) != me).map(|m| m.id));
+        // Rencord's NoBlockedMessages: messages from people you've blocked
+        // (and, if set, ignored) aren't shown, and don't count as missed.
+        let hide = self.rencord.enabled("NoBlockedMessages").map(|e| e.settings.bool("alsoHideIgnored"));
+        let relationships = &self.store.relationships;
+        let hidden = |m: &Message| hide.is_some_and(|ignored_too| relationships.get(&m.author.id).is_some_and(|r| r.kind == 2 || (ignored_too && r.user_ignored)));
+        let first_new = new_since.and_then(|n| cm.list.iter().find(|m| m.id > n.last_read && Some(m.author.id) != me && !hidden(m)).map(|m| m.id));
         let anchor_id = egui::Id::new(("message_anchor", ch.0));
         // A jump (reply, new-messages bar) or putting the chat back where you
         // were: egui's stick-to-bottom would undo the scroll, so it's off for
@@ -1792,6 +1810,9 @@ impl RustCord {
                 // a height that moved with it made the rows (names, times) jitter.
                 pad_to_whole(ui, origin);
                 for m in &cm.list {
+                    if hidden(m) {
+                        continue;
+                    }
                     let day = local_day(&m.timestamp);
                     let new_day = prev.map(|p| local_day(&p.timestamp)) != Some(day);
                     let unread_here = marker == Some(m.id);
@@ -1862,6 +1883,8 @@ impl RustCord {
                 ui.add_space(23.0);
                 ui.data_mut(|d| d.insert_temp(heights_id, (width, std::sync::Arc::new(heights))));
                 let at_bottom = viewport.bottom() >= ui.cursor().top() - origin - 2.0;
+                // For auto_ack: scrolled up, the channel isn't read yet (as in Discord).
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(("chat_at_bottom", ch.0)), at_bottom));
                 if let Some((_, msg, off, pages)) = restoring {
                     if let Some(target) = restore_to {
                         log::info!("nav: {ch} back at {msg} (view top {:.0} -> {target:.0})", viewport.top());
@@ -1945,7 +1968,7 @@ impl RustCord {
         }
 
         if let Some(n) = new_since.filter(|n| n.bar) {
-            let count = cm.list.iter().filter(|m| m.id > n.last_read && Some(m.author.id) != me).count();
+            let count = cm.list.iter().filter(|m| m.id > n.last_read && Some(m.author.id) != me && !hidden(m)).count();
             // More missed than is loaded: "50+ new messages".
             let more = cm.has_more && cm.list.first().is_some_and(|m| m.id > n.last_read);
             let since = first_new.filter(|_| !more).unwrap_or(n.last_read);
@@ -2071,7 +2094,7 @@ impl RustCord {
             }
             tools.push(Tool::Reply);
             tools.push(Tool::Forward);
-            if Some(m.author.id) == me {
+            if Some(m.author.id) == me && editable(m) {
                 tools.push(Tool::Edit);
             }
         }
@@ -2188,28 +2211,34 @@ impl RustCord {
                     actions.push(UiAction::AudioMute);
                 }
 
-                // Seek bar.
+                // Seek bar. click or drag, the knob follows the pointer while dragging and the seek happens on release
                 let rail = Rect::from_min_max(
                     pos2(play.right() + 18.0 + tw, bar.center().y - 3.0),
                     pos2(vol.left() - 10.0, bar.center().y + 3.0),
                 );
                 if rail.width() > 20.0 {
                     let sr = ui.interact(rail.expand2(vec2(0.0, 8.0)), egui::Id::new(("audio_seek", &a.url)), Sense::click_and_drag());
+                    let at = |x: f32| ((x - rail.left()) / rail.width()).clamp(0.0, 1.0);
                     let frac = match st.duration {
                         Some(d) if d.as_secs_f32() > 0.0 => (st.position.as_secs_f32() / d.as_secs_f32()).clamp(0.0, 1.0),
                         _ => 0.0,
                     };
+                    let shown = match sr.interact_pointer_pos().filter(|_| sr.dragged()) {
+                        Some(p) => at(p.x),
+                        None => frac,
+                    };
                     ui.painter().rect_filled(rail, 3.0, crate::style::rgba(255, 255, 255, 77));
-                    let filled = Rect::from_min_max(rail.min, pos2(rail.left() + rail.width() * frac, rail.max.y));
+                    let filled = Rect::from_min_max(rail.min, pos2(rail.left() + rail.width() * shown, rail.max.y));
                     ui.painter().rect_filled(filled, 3.0, t.accent);
                     if sr.hovered() || sr.dragged() {
                         ui.painter().circle_filled(pos2(filled.right(), rail.center().y), 6.0, Color32::WHITE);
                     }
                     if sr.clicked() || sr.drag_stopped() {
-                        if let Some(p) = sr.interact_pointer_pos() {
-                            actions.push(UiAction::AudioSeek(a.url.clone(), (p.x - rail.left()) / rail.width()));
+                        if let Some(p) = sr.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+                            actions.push(UiAction::AudioSeek(a.url.clone(), at(p.x)));
                         }
                     }
+                    sr.on_hover_cursor(CursorIcon::PointingHand);
                 }
             });
     }
@@ -2459,6 +2488,16 @@ impl RustCord {
         Some((if m.kind == 3 { call_text(m, &who, self.store.me_id()).0 } else { line }, who))
     }
 
+    /// The message header's name, and with Rencord's ShowMeYourName
+    /// (Vencord's) the other name in brackets after it.
+    fn header_names(&self, m: &Message) -> (String, Option<String>) {
+        let name = self.author_name(m);
+        match self.rencord.enabled(rencord::plugins::ui_plugins::SHOW_ME_YOUR_NAME_ID) {
+            Some(p) => rencord::plugins::ui_plugins::shown_names(&p.settings.text("mode"), &name, &m.author.username),
+            None => (name, None),
+        }
+    }
+
     /// Server nickname in a server, friend nickname in a DM, else display name.
     pub(super) fn author_name(&self, m: &Message) -> String {
         m.member
@@ -2484,7 +2523,7 @@ impl RustCord {
             let inner = &tail[1..end];
             let id = |s: &str| s.parse::<u64>().ok().map(Id);
             let replaced = if let Some(r) = inner.strip_prefix("@&") {
-                id(r).map(|r| format!("@{}", self.store.role_name(m.guild_id, r).unwrap_or_else(|| "deleted-role".into())))
+                id(r).map(|r| format!("@{}", self.store.role_name(self.guild_of(m), r).unwrap_or_else(|| "deleted-role".into())))
             } else if let Some(u) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
                 id(u).map(|u| format!("@{}", self.user_name(m, u)))
             } else if let Some(c) = inner.strip_prefix('#') {
@@ -2552,7 +2591,7 @@ impl RustCord {
                     return;
                 }
                 if resp.hovered() {
-                    self.profiles_wanted.borrow_mut().push((m.author.id, m.guild_id));
+                    self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
                     let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
@@ -2571,12 +2610,21 @@ impl RustCord {
                     open_profile(&resp.on_hover_cursor(CursorIcon::PointingHand), actions);
                 }
                 let name_font = self.author_font(m, crate::style::medium(text_px()));
+                let (shown, also) = self.header_names(m);
                 let name = ui
-                    .add(Label::new(RichText::new(self.author_name(m)).font(name_font).color(self.name_color(m))).selectable(false).sense(Sense::click()))
+                    .add(Label::new(RichText::new(shown).font(name_font).color(self.name_color(m))).selectable(false).sense(Sense::click()))
                     .on_hover_cursor(CursorIcon::PointingHand);
                 open_profile(&name, actions);
+                if let Some(also) = also {
+                    ui.label(RichText::new(format!("({also})")).size(text_px() * 0.85).color(t.text_muted));
+                }
                 self.role_dot(ui, m);
                 super::bot_badge(ui, t, &m.author);
+                if let Some(e) = self.rencord.enabled("PlatformIndicators").filter(|e| e.settings.bool("messages")) {
+                    if let Some(p) = self.store.presences.get(&m.author.id) {
+                        super::platform_indicators_ui(ui, &p.client_status, e.settings.bool("colorMobileIndicator"), t.text_muted);
+                    }
+                }
             }
             ui.vertical(|ui| {
                 ui.set_max_width((ui.available_width() - 24.0).max(100.0));
@@ -2699,6 +2747,9 @@ impl RustCord {
         if compact {
             self.compact_row(ui, m, color, forced, editing, actions);
         } else {
+        // (The avatar column's middle: a grouped message has no avatar, but
+        // its thread still gets the spine.)
+        let (mut avatar, mut spine_x, mut thread_card) = (None, None, None);
         ui.horizontal_top(|ui| {
             ui.add_space(16.0);
             let open_profile = |resp: &Response, actions: &mut Vec<UiAction>| {
@@ -2708,7 +2759,7 @@ impl RustCord {
                 }
                 // Hovering a name / avatar fetches the profile ahead of the click.
                 if resp.hovered() {
-                    self.profiles_wanted.borrow_mut().push((m.author.id, m.guild_id));
+                    self.profiles_wanted.borrow_mut().push((m.author.id, self.guild_of(m)));
                 }
                 if resp.clicked() {
                     let at = resp.interact_pointer_pos().unwrap_or(resp.rect.right_top());
@@ -2718,7 +2769,8 @@ impl RustCord {
             };
             let system = is_system(m);
             if grouped {
-                ui.allocate_exact_size(vec2(40.0, 1.0), Sense::hover());
+                let (gutter, _) = ui.allocate_exact_size(vec2(40.0, 1.0), Sense::hover());
+                spine_x = Some(gutter.center().x);
             } else if system {
                 // The gutter icon, level with the 22 px line.
                 let (rect, _) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::hover());
@@ -2726,6 +2778,8 @@ impl RustCord {
                 system_icon(ui, t, kind, rect);
             } else {
                 let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+                avatar = Some(rect);
+                spine_x = Some(rect.center().x);
                 // Like Discord: an animated avatar and decoration play while the
                 // message is hovered (last frame's hover: the row's size isn't
                 // known until it's laid out).
@@ -2749,10 +2803,14 @@ impl RustCord {
                         // Their Nitro display-name font (Discord's chat shows the font
                         // with the role colour; the effects are for profiles).
                         let name_font = self.author_font(m, crate::style::medium(text_px()));
+                        let (shown, also) = self.header_names(m);
                         let name = ui
-                            .add(Label::new(RichText::new(self.author_name(m)).font(name_font).color(self.name_color(m))).sense(Sense::click()))
+                            .add(Label::new(RichText::new(shown).font(name_font).color(self.name_color(m))).sense(Sense::click()))
                             .on_hover_cursor(CursorIcon::PointingHand);
                         open_profile(&name, actions);
+                        if let Some(also) = also {
+                            ui.label(RichText::new(format!("({also})")).size(text_px() * 0.85).color(self.theme.text_muted));
+                        }
                         self.role_dot(ui, m);
                         if let Some((tag, badge)) = m.author.server_tag() {
                             if let (Some(pos), Some(guild)) = (self.tag_chip(ui, &tag, badge), m.author.server_tag_guild()) {
@@ -2763,15 +2821,33 @@ impl RustCord {
                             ui.add(egui::Image::new(url).fit_to_exact_size(vec2(20.0, 20.0)));
                         }
                         super::bot_badge(ui, t, &m.author);
+                        if let Some(e) = self.rencord.enabled("PlatformIndicators").filter(|e| e.settings.bool("messages")) {
+                            if let Some(p) = self.store.presences.get(&m.author.id) {
+                                super::platform_indicators_ui(ui, &p.client_status, e.settings.bool("colorMobileIndicator"), t.text_muted);
+                            }
+                        }
                         ui.add_space(2.0);
                         ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
                     });
                     // Discord's header line is 22 px: the text follows 2 px sooner.
                     ui.add_space(-2.0);
                 }
-                self.message_body(ui, m, color, forced, editing, actions);
+                thread_card = self.message_body(ui, m, color, forced, editing, actions);
             });
         });
+        // Discord's spine down into the thread's card: from where the
+        // message's accessories begin, below the avatar if there is one.
+        if let (Some(x0), Some((accessories_top, card))) = (spine_x, thread_card) {
+            let top = avatar.map_or(accessories_top, |av: Rect| accessories_top.max(av.bottom() + 4.0));
+            let (y_mid, rad) = (card.center().y, 6.0);
+            let mut pts = vec![pos2(x0, top.min(y_mid - rad)), pos2(x0, y_mid - rad)];
+            for k in 1..=6 {
+                let a = std::f32::consts::FRAC_PI_2 * k as f32 / 6.0;
+                pts.push(pos2(x0 + rad - rad * a.cos(), y_mid - rad + rad * a.sin()));
+            }
+            pts.push(pos2(card.left() - 4.0, y_mid));
+            ui.painter().add(Shape::line(pts, Stroke::new(2.0_f32, self.theme.interactive_muted)));
+        }
         }
 
         // Hover background, deleted overlay, hover time and toolbar.
@@ -2789,7 +2865,12 @@ impl RustCord {
             } else {
                 ui.rect_contains_pointer(rect)
             };
-        let mentions_me = me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me)) || m.mention_everyone;
+        // Highlighted like Discord: you, @everyone / @here, or one of your roles.
+        // (A message loaded from history carries no guild_id: from its channel.)
+        let my_roles = self.guild_of(m).and_then(|g| self.store.my_roles.get(&g));
+        let mentions_me = me.is_some_and(|me| m.mentions.iter().any(|u| u.id == me))
+            || m.mention_everyone
+            || my_roles.is_some_and(|r| m.mention_roles.iter().any(|id| r.contains(id)));
         // Rencord's MessageSelect: a circle beside the message while Ctrl +
         // Shift is held (and on the checked ones after), the row one big button.
         let picked = self.picked_msgs.0 == m.channel_id && self.picked_msgs.1.contains(&m.id);
@@ -2956,6 +3037,9 @@ impl RustCord {
         }
     }
 
+    /// A message's content and accessories; the card of a thread started
+    /// from it comes back with where the accessories begin, for the spine
+    /// joining it to the avatar column.
     fn message_body(
         &self,
         ui: &mut Ui,
@@ -2964,7 +3048,7 @@ impl RustCord {
         forced: bool,
         editing: &mut Option<EditState>,
         actions: &mut Vec<UiAction>,
-    ) {
+    ) -> Option<(f32, Rect)> {
         let t = &self.theme;
 
         if let Some(es) = editing.as_mut().filter(|e| e.msg == m.id) {
@@ -3006,13 +3090,17 @@ impl RustCord {
         } else {
             if m.meta.edits_inline {
                 for past in &m.meta.edit_history {
+                    self.edited_suffix.set(true);
                     self.render_markdown(ui, m, &past.content, t.text_muted, true, actions);
-                    ui.label(RichText::new("(edited)").size(10.5).color(t.text_muted));
+                    if self.edited_suffix.take() {
+                        ui.label(RichText::new("(edited)").size(10.5).color(t.text_muted));
+                    }
                 }
             }
             if m.kind == 24 && self.automod_ui(ui, m, actions) {
-                return;
+                return None;
             }
+            let mut edited_shown = false;
             if matches!(m.kind, 18 | 46 | FRIEND_REQUEST_ACCEPTED) {
                 self.rich_system_message(ui, m, actions);
             } else if m.kind == 6 {
@@ -3049,7 +3137,10 @@ impl RustCord {
                     ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
                 });
             } else if !m.content.is_empty() && !link_only_media(m) {
+                // "(edited)" goes at the end of the text, when it ends in a line of text.
+                self.edited_suffix.set(m.edited_timestamp.is_some());
                 self.render_markdown(ui, m, &m.content, color, forced, actions);
+                edited_shown = m.edited_timestamp.is_some() && !self.edited_suffix.take();
             }
 
             // Forwarded message: "Forwarded" header, then the snapshot in a quote box.
@@ -3092,19 +3183,11 @@ impl RustCord {
             }
 
             // (Without text, "(edited)" goes under the embeds and buttons.)
-            let edited = (m.edited_timestamp.is_some() && !m.content.is_empty()) || !m.meta.edit_history.is_empty();
+            let edited = !edited_shown && ((m.edited_timestamp.is_some() && !m.content.is_empty()) || !m.meta.edit_history.is_empty());
             if edited || m.meta.deleted || m.meta.failed {
                 ui.horizontal(|ui| {
                     if edited {
-                        let r = ui.label(RichText::new("(edited)").size(10.5).color(t.text_muted));
-                        if !m.meta.edits_inline && !m.meta.edit_history.is_empty() {
-                            r.on_hover_ui(|ui| {
-                                ui.label(RichText::new("Previous versions (MessageLogger)").strong());
-                                for past in &m.meta.edit_history {
-                                    ui.label(&past.content);
-                                }
-                            });
-                        }
+                        self.edited_label(ui, m);
                     }
                     if m.meta.deleted {
                         ui.label(RichText::new("(deleted)").size(10.5).color(t.danger));
@@ -3116,6 +3199,8 @@ impl RustCord {
             }
         }
 
+        // Discord's thread spine starts where the accessories do.
+        let accessories_top = ui.cursor().top();
         self.attachments_ui(ui, &m.attachments, actions);
 
         // Stickers.
@@ -3201,6 +3286,47 @@ impl RustCord {
                 ui.ctx().data_mut(|d| d.insert_temp(row_id, Rect::from_min_max(row.min, pos2(row.right() + 30.0, row.bottom()))));
             });
         }
+
+        // The thread started from this message (it has the message's id).
+        const HAS_THREAD: u64 = 1 << 5;
+        let thread = (m.flags & HAS_THREAD != 0).then(|| self.store.channels.get(&m.id)).flatten().filter(|c| channel_kind::is_thread(c.kind))?;
+        ui.add_space(4.0);
+        Some((accessories_top, self.thread_card(ui, Some(thread.id), &Store::channel_label(thread), actions)))
+    }
+
+    /// A thread's card (Discord: mod-subtle fill, 4 px corners, 8 px padding;
+    /// name + "N Messages ›", then its latest news); opens the thread.
+    fn thread_card(&self, ui: &mut Ui, thread: Option<Id>, name: &str, actions: &mut Vec<UiAction>) -> Rect {
+        let t = &self.theme;
+        let known = thread.and_then(|id| self.store.channels.get(&id));
+        let cta = match known.and_then(|c| c.message_count) {
+            Some(1) => "1 Message \u{203a}".to_string(),
+            Some(n) if n > 0 => format!("{n} Messages \u{203a}"),
+            _ => "See Thread \u{203a}".to_string(),
+        };
+        let last = known.and_then(|c| c.last_message_id).or(thread).map(|id| id.timestamp_ms());
+        let semibold = egui::FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into()));
+        let g_name = ui.painter().layout_no_wrap(name.to_string(), semibold.clone(), t.header_primary);
+        let g_cta = ui.painter().layout_no_wrap(cta, semibold, t.text_link);
+        let g_body = ui.painter().layout_no_wrap("There are no recent messages in this thread.".into(), egui::FontId::proportional(14.0), t.text_normal);
+        let g_ago = ui.painter().layout_no_wrap(last.map(short_ago).unwrap_or_default(), egui::FontId::proportional(14.0), t.text_muted);
+        let inner_w = (g_name.size().x + 8.0 + g_cta.size().x).max(g_body.size().x + 8.0 + g_ago.size().x);
+        let (card, resp) = ui.allocate_exact_size(vec2((inner_w + 18.0).min(ui.available_width()), 56.0), Sense::click());
+        ui.painter().rect_filled(card, 4.0, crate::style::rgba(151, 151, 159, if resp.hovered() { 41 } else { 31 }));
+        let p = ui.painter_at(card);
+        let (x, y1, y2) = (card.left() + 9.0, card.top() + 9.0, card.top() + 29.0);
+        let name_w = g_name.size().x;
+        p.galley(pos2(x, y1 + (18.0 - g_name.size().y) / 2.0), g_name, t.header_primary);
+        p.galley(pos2(x + name_w + 8.0, y1 + (18.0 - g_cta.size().y) / 2.0), g_cta, t.text_link);
+        let body_w = g_body.size().x;
+        p.galley(pos2(x, y2 + (18.0 - g_body.size().y) / 2.0), g_body, t.text_normal);
+        p.galley(pos2(x + body_w + 8.0, y2 + (18.0 - g_ago.size().y) / 2.0), g_ago, t.text_muted);
+        if let Some(id) = thread {
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                actions.push(UiAction::OpenThread(id));
+            }
+        }
+        card
     }
 
     // ---- markdown -------------------------------------------------------
@@ -3258,6 +3384,12 @@ impl RustCord {
         let quote_edges: Vec<(bool, bool)> = (0..blocks.len())
             .map(|i| (!is_quote(i.checked_sub(1).and_then(|j| blocks.get(j))), !is_quote(blocks.get(i + 1))))
             .collect();
+        // "(edited)" asked for: passed on to the last line when that's text;
+        // otherwise set again after the blocks (not before: an earlier line
+        // would take it), for the caller to put it on its own line.
+        let edited = self.edited_suffix.take();
+        let last = blocks.len().saturating_sub(1);
+        let edited_inline = edited && matches!(blocks.last(), Some(Block::Line { inlines, .. }) if !inlines.is_empty());
         for (block_index, block) in blocks.into_iter().enumerate() {
             let first_block = block_index == 0;
             let (quote_first, quote_last) = quote_edges[block_index];
@@ -3335,6 +3467,9 @@ impl RustCord {
                         LineKind::Subtext => (14.0, if forced { color } else { t.text_muted }),
                         _ => (base, color),
                     };
+                    if edited_inline && block_index == last {
+                        self.edited_suffix.set(true);
+                    }
                     match kind {
                         LineKind::Quote => {
                             // Discord's quote: one 4 px bar (rgb 108,108,118, round ends)
@@ -3391,6 +3526,9 @@ impl RustCord {
                 }
             }
         }
+        if edited && !edited_inline {
+            self.edited_suffix.set(true);
+        }
     }
 
     /// How wide `text` would be on unbroken lines (its widest line), as
@@ -3425,7 +3563,7 @@ impl RustCord {
                     Inline::Link { text, style, .. } => measure(text, FontId::new(size, crate::style::markup_family(style.bold, style.italic))),
                     Inline::User(id) => chip(format!("@{}", self.user_name(m, *id))),
                     Inline::Channel(id) => chip(self.store.channel_name(*id)) + size + 2.0,
-                    Inline::Role(id) => chip(format!("@{}", self.store.role_name(m.guild_id, *id).unwrap_or_else(|| "deleted-role".into()))),
+                    Inline::Role(id) => chip(format!("@{}", self.store.role_name(self.guild_of(m), *id).unwrap_or_else(|| "deleted-role".into()))),
                     Inline::Everyone(word) => chip(word.to_string()),
                     Inline::Command(name) => chip(format!("/{name}")),
                     Inline::Nav(label) => chip(label.to_string()),
@@ -3446,6 +3584,19 @@ impl RustCord {
             .or_else(|| self.store.users.get(&id))
             .map(|u| self.store.name_in(self.guild_of(m), Some(m.channel_id), u))
             .unwrap_or_else(|| "unknown-user".into())
+    }
+
+    /// Discord's "(edited)" mark; with MessageLogger's earlier versions on hover.
+    fn edited_label(&self, ui: &mut Ui, m: &Message) {
+        let r = ui.label(RichText::new("(edited)").size(10.5).color(self.theme.text_muted));
+        if !m.meta.edits_inline && !m.meta.edit_history.is_empty() {
+            r.on_hover_ui(|ui| {
+                ui.label(RichText::new("Previous versions (MessageLogger)").strong());
+                for past in &m.meta.edit_history {
+                    ui.label(&past.content);
+                }
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3532,6 +3683,7 @@ impl RustCord {
                             let hidden = !self.spoiler_shown((m.id, k));
                             let (bg_hidden, bg_hover, bg_shown) = spoiler_colors(t);
                             let (pos, galley, r) = Label::new(rt).sense(if hidden { Sense::click() } else { Sense::hover() }).layout_in_ui(ui);
+                            let r = if hidden { r.on_hover_cursor(egui::CursorIcon::PointingHand) } else { r };
                             let bg = if !hidden {
                                 bg_shown
                             } else if r.hovered() {
@@ -3561,6 +3713,7 @@ impl RustCord {
                         let _ = url;
                         let rt = RichText::new(text).size(size).color(Color32::TRANSPARENT);
                         let (pos, galley, r) = Label::new(rt).sense(Sense::click()).layout_in_ui(ui);
+                        let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let (bg, bg_hover, _) = spoiler_colors(t);
                         for row in &galley.rows {
                             let line = row.rect.translate(pos.to_vec2());
@@ -3599,7 +3752,7 @@ impl RustCord {
                         }
                     }
                     Inline::Role(id) => {
-                        let name = self.store.role_name(m.guild_id, *id).unwrap_or_else(|| "deleted-role".into());
+                        let name = self.store.role_name(self.guild_of(m), *id).unwrap_or_else(|| "deleted-role".into());
                         // Coloured roles tint their mention.
                         let rc = self.store.role_color(self.guild_of(m), &[*id]).filter(|c| *c != 0).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
                         mention_chip_with(ui, t, None, format!("@{name}"), size, rc, false);
@@ -3642,6 +3795,11 @@ impl RustCord {
                         }
                     }
                 }
+            }
+            // Discord's "(edited)": after the message's last line of text.
+            if self.edited_suffix.take() {
+                ui.add_space(4.0);
+                self.edited_label(ui, m);
             }
         });
         // More than one row: the text wrapped (an embed then takes its full width).
@@ -3968,7 +4126,8 @@ impl RustCord {
                         if !first {
                             ui.add_space(8.0);
                         }
-                        ui.allocate_exact_size(vec2(32.0, 56.0), Sense::click())
+                        let (r, b) = ui.allocate_exact_size(vec2(32.0, 56.0), Sense::click());
+                        (r, b.on_hover_cursor(egui::CursorIcon::PointingHand))
                     };
 
                     // Gift button: a gift box (opens Nitro gifting).
@@ -4121,7 +4280,7 @@ impl RustCord {
                 cm.list
                     .iter()
                     .rev()
-                    .find(|m| Some(m.author.id) == me && !m.meta.deleted && !m.meta.pending)
+                    .find(|m| Some(m.author.id) == me && !m.meta.deleted && !m.meta.pending && editable(m))
                     .map(|m| m.id)
             });
             if let Some(msg) = last {
@@ -4420,7 +4579,7 @@ impl RustCord {
                                 }
                                 menu_separator(ui, &t);
                             }
-                            if mine && menu_row(ui, &t, icon::EDIT, "Edit Message", false, false).clicked() {
+                            if mine && editable(&m) && menu_row(ui, &t, icon::EDIT, "Edit Message", false, false).clicked() {
                                 choice = Some(Choice::Edit);
                             }
                             if menu_row(ui, &t, icon::REPLY, "Reply", false, false).clicked() {
@@ -4510,7 +4669,7 @@ impl RustCord {
                 Choice::MarkUnread => self.mark_unread(c, id),
                 Choice::CopyLink => self.copy_link(c, id),
                 Choice::Speak => self.speak(c, id),
-                Choice::Delete => self.delete_message(c, id),
+                Choice::Delete => self.ask_delete(m.clone()),
                 Choice::CopyId => ctx.copy_text(m.id.to_string()),
                 Choice::Plugin(p, a) => self.run_plugin_action(c, id, p, a),
                 Choice::CopyImage => {
@@ -4630,37 +4789,8 @@ impl RustCord {
                     ui.add_space(4.0);
                     ui.label(RichText::new(format_timestamp(&m.timestamp)).font(crate::style::medium(12.0)).color(t.text_muted));
                 });
-                // The thread's card (Discord: mod-subtle fill, 4 px corners,
-                // 8 px padding; name + "N Messages ›", then its latest news).
-                let known = thread.and_then(|id| self.store.channels.get(&id));
-                let cta = match known.and_then(|c| c.message_count) {
-                    Some(1) => "1 Message \u{203a}".to_string(),
-                    Some(n) if n > 0 => format!("{n} Messages \u{203a}"),
-                    _ => "See Thread \u{203a}".to_string(),
-                };
-                let last = known.and_then(|c| c.last_message_id).or(thread).map(|id| id.timestamp_ms());
-                let semibold = egui::FontId::new(14.0, egui::FontFamily::Name(crate::style::BOLD.into()));
-                let g_name = ui.painter().layout_no_wrap(name.clone(), semibold.clone(), t.header_primary);
-                let g_cta = ui.painter().layout_no_wrap(cta, semibold, t.text_link);
-                let g_body = ui.painter().layout_no_wrap("There are no recent messages in this thread.".into(), egui::FontId::proportional(14.0), t.text_normal);
-                let g_ago = ui.painter().layout_no_wrap(last.map(short_ago).unwrap_or_default(), egui::FontId::proportional(14.0), t.text_muted);
-                let inner_w = (g_name.size().x + 8.0 + g_cta.size().x).max(g_body.size().x + 8.0 + g_ago.size().x);
                 ui.add_space(-1.0);
-                let (card, resp) = ui.allocate_exact_size(vec2((inner_w + 18.0).min(ui.available_width()), 56.0), Sense::click());
-                ui.painter().rect_filled(card, 4.0, crate::style::rgba(151, 151, 159, if resp.hovered() { 41 } else { 31 }));
-                let p = ui.painter_at(card);
-                let (x, y1, y2) = (card.left() + 9.0, card.top() + 9.0, card.top() + 29.0);
-                let name_w = g_name.size().x;
-                p.galley(pos2(x, y1 + (18.0 - g_name.size().y) / 2.0), g_name, t.header_primary);
-                p.galley(pos2(x + name_w + 8.0, y1 + (18.0 - g_cta.size().y) / 2.0), g_cta, t.text_link);
-                let body_w = g_body.size().x;
-                p.galley(pos2(x, y2 + (18.0 - g_body.size().y) / 2.0), g_body, t.text_normal);
-                p.galley(pos2(x + body_w + 8.0, y2 + (18.0 - g_ago.size().y) / 2.0), g_ago, t.text_muted);
-                if let Some(id) = thread {
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        actions.push(UiAction::OpenThread(id));
-                    }
-                }
+                self.thread_card(ui, thread, &name, actions);
             }
             46 => {
                 let e = m.embeds.iter().find(|e| e.kind.as_deref() == Some("poll_result"));

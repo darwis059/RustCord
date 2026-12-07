@@ -82,14 +82,17 @@ pub enum Command {
     /// The invite modal's per-friend "Invite": the link sent as a message to
     /// their DM (opened first when there isn't one yet), like Discord does.
     SendInvite { user: Id, dm: Option<Id>, content: String, nonce: String },
-    GuildSettings { guild: Id, patch: serde_json::Value },
+    /// Changes to your own settings for servers: `{server id: change}`.
+    GuildSettings(serde_json::Value),
     LeaveGuild(Id),
     /// Leave a group DM (or close a DM); `silent` suppresses the system leave message.
     LeaveGroup { channel: Id, silent: bool },
     /// Accept (true) / ignore a message request.
     AnswerRequest { channel: Id, accept: bool },
     FetchRequestPreviews(Vec<Id>),
-    SendFriendRequest(String),
+    /// A friend request by username (Friends → Add Friend), with the answer
+    /// to the captcha Discord asked for on the first try.
+    SendFriendRequest { name: String, captcha: Option<discord::model::CaptchaAnswer> },
     /// Game names / icons for Game Collection.
     FetchApps(Vec<Id>),
     /// Ignore someone (Discord's "Ignore"), or stop ignoring them.
@@ -149,6 +152,9 @@ pub enum Command {
     /// A multipart POST (stickers, soundboard sounds): text fields plus one
     /// file (name, bytes, MIME type). Answered as `Event::Api`.
     ApiUpload { tag: String, path: String, fields: Vec<(String, String)>, file: (String, Vec<u8>, String) },
+    /// Files put in Discord's storage the way a message's are (a bot form's
+    /// file fields): answered as `Event::Api` with their `attachments` entries.
+    StoreFiles { tag: String, channel: Id, uploads: Vec<discord::model::Upload> },
     /// An account change (username, email, password, logging a device out).
     /// Discord may answer "verify it's you": that comes back as
     /// `Ok({"__mfa": {ticket, methods}})`; send it again with `mfa` =
@@ -187,10 +193,15 @@ pub enum Command {
 
 pub enum Event {
     Gateway(GatewayEvent),
+    /// Discord refused the login on a request: the session is over, as
+    /// with the gateway's `AuthFailed` (see `Http::login_refused`).
+    LoginRefused,
     Messages { channel: Id, before: Option<Id>, result: Result<Vec<Message>, String> },
     SendFailed { channel: Id, nonce: String, error: String },
     /// Discord wants a captcha solved before it takes this friend request.
     FriendCaptcha { user: Id, challenge: crate::captcha_view::Challenge, stranger: bool },
+    /// Discord wants a captcha solved before it takes this friend request by username.
+    FriendRequestCaptcha { name: String, challenge: crate::captcha_view::Challenge },
     /// Accepting this person's friend request needs confirming: you share
     /// no friends or small servers with them.
     FriendStranger { user: Id },
@@ -256,7 +267,7 @@ pub enum Event {
     StreamHandle(u64, Option<std::sync::Arc<voice::StreamHandle>>, Option<std::sync::Arc<voice::WatchHandle>>),
     /// The account as of the last session (from disk), to show while the
     /// gateway connects. Ignored once the real READY has arrived.
-    CachedReady(serde_json::Value),
+    CachedReady(crate::cache::Snapshot),
     /// A game set or cleared its Rich Presence (local RPC).
     Rpc(crate::rpc::RpcEvent),
     /// Whether some users are on RustCord, as of now (the RustCord badge).
@@ -680,6 +691,7 @@ fn load_client_identity() {
         Err(e) => log::info!("identity: no WebView2 version ({e}); using the built-in Chrome version"),
     }
     voice::set_user_agent(discord::fingerprint::user_agent());
+    crate::browser_locale::load();
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let saved = client_build_file().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
@@ -707,6 +719,7 @@ fn load_client_identity() {
 /// couldn't be reached).
 async fn end_session(http: Http, done: Option<std::sync::mpsc::Sender<()>>) {
     match tokio::time::timeout(std::time::Duration::from_secs(8), http.logout()).await {
+        _ if http.login_refused() => log::info!("logout: Discord had already ended this login"),
         Ok(Ok(())) => log::info!("logout: the session was ended at Discord"),
         Ok(Err(e)) => log::warn!("logout: Discord didn't end the session ({e:#}); it stays listed under Devices until it is logged out there"),
         Err(_) => log::warn!("logout: no answer from Discord; the session stays listed under Devices until it is logged out there"),
@@ -802,17 +815,15 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 em = base.for_session(session);
                 presence_cache::set_account(account);
                 http = Http::new(Some(token.clone()));
+                // Discord refusing the login on a request ends the session
+                // here as its gateway refusing it does (#153).
+                let refused = em.clone();
+                http.on_login_refused(move || refused.emit(Event::LoginRefused));
                 // Show the account as it was last time while the gateway
                 // connects (READY for a big account takes a few seconds).
                 if let Some(account) = account {
                     let em = em.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let start = std::time::Instant::now();
-                        if let Some(v) = crate::cache::load_ready(account) {
-                            log::info!("cache: account snapshot read in {} ms", start.elapsed().as_millis());
-                            em.emit(Event::CachedReady(v));
-                        }
-                    });
+                    crate::cache::show_ready(account, move |snapshot| em.emit(Event::CachedReady(snapshot)));
                 }
                 // Dev aid: RUSTCORD_DUMP_API="/a|/b" saves those GET responses
                 // as JSON next to the log (for studying Discord's API shapes).
@@ -864,8 +875,11 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         // Discord retires the old login as it hands over the new
                         // one: every request from here on sends the new one, not
                         // only those after the app has heard of it.
-                        if let GatewayEvent::TokenRefreshed(token) = &e {
-                            http2.set_token(token.clone());
+                        match &e {
+                            GatewayEvent::TokenRefreshed(token) => http2.set_token(token.clone()),
+                            GatewayEvent::Connected => http2.set_session_live(true),
+                            GatewayEvent::Connecting | GatewayEvent::Disconnected { .. } | GatewayEvent::AuthFailed | GatewayEvent::Fatal(_) => http2.set_session_live(false),
+                            GatewayEvent::Dispatch { .. } => {}
                         }
                         if let GatewayEvent::Dispatch { name, data } = &e {
                             if name == "READY" {
@@ -984,10 +998,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let kind = SendKind::Invite { user, dm, content, nonce };
                 let _ = send_queue.send(SendJob { http: http.clone(), em: em.clone(), kind });
             }
-            Command::GuildSettings { guild, patch } => {
+            Command::GuildSettings(guilds) => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = http.guild_settings(guild, patch).await {
+                    if let Err(e) = http.guild_settings(guilds).await {
                         em.emit(Event::Error(format!("Couldn't save the server setting: {e:#}")));
                     }
                 });
@@ -1044,11 +1058,20 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     }
                 });
             }
-            Command::SendFriendRequest(name) => {
+            Command::SendFriendRequest { name, captcha } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    let r = http.send_friend_request(&name).await.map(|_| name).map_err(|e| format!("{e:#}"));
-                    em.emit(Event::FriendRequest(r));
+                    let Err(e) = http.send_friend_request(&name, captcha.as_ref()).await else {
+                        em.emit(Event::FriendRequest(Ok(name)));
+                        return;
+                    };
+                    let error = format!("{e:#}");
+                    // Asked once: a second challenge means the answer wasn't taken.
+                    match crate::captcha_view::Challenge::from_error(&error) {
+                        Some(challenge) if captcha.is_none() => em.emit(Event::FriendRequestCaptcha { name, challenge }),
+                        Some(_) => em.emit(Event::FriendRequest(Err("Discord didn't accept the captcha. Try again.".into()))),
+                        None => em.emit(Event::FriendRequest(Err(error))),
+                    }
                 });
             }
             Command::FetchQuests => {
@@ -1089,12 +1112,16 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 }
             }
             Command::VoiceConnect { gen, user, session_id, token, endpoint, server, channel } => {
-                if let Some(old) = call.take() {
-                    old.disconnect();
-                }
                 let cfg = voice::VoiceConfig { user_id: user.0, session_id, token, endpoint, server_id: server.0, channel_id: channel.0 };
                 let em2 = em.clone();
-                let handle = voice::VoiceHandle::connect(cfg, tokio::runtime::Handle::current(), move |e| em2.emit(Event::Voice(gen, e)));
+                let on_event = move |e| em2.emit(Event::Voice(gen, e));
+                let rt = tokio::runtime::Handle::current();
+                // A call still running here was moved to another voice server: the
+                // streams being watched keep playing through the new one.
+                let handle = match call.take() {
+                    Some(old) => old.reconnect(cfg, rt, on_event),
+                    None => voice::VoiceHandle::connect(cfg, rt, on_event),
+                };
                 if let Some((_, _, mute, deaf)) = voice_where {
                     handle.set_self_mute(mute);
                     handle.set_self_deaf(deaf);
@@ -1455,6 +1482,13 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
                     let result = http.upload_form(&path, &fields, file).await.map_err(|e| format!("{e:#}"));
+                    em.emit(Event::Api { tag, result });
+                });
+            }
+            Command::StoreFiles { tag, channel, uploads } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    let result = http.store_files(channel, &uploads).await.map(serde_json::Value::Array).map_err(|e| format!("{e:#}"));
                     em.emit(Event::Api { tag, result });
                 });
             }

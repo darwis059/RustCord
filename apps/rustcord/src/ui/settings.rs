@@ -185,6 +185,23 @@ pub(super) fn heading(ui: &mut Ui, t: &Theme, text: &str) {
     ui.add_space(16.0);
 }
 
+/// The answer to a "verify it's you" step as Discord checks it. Authenticator
+/// apps show codes in groups ("123 456") and backup codes are often copied with
+/// a dash, so spaces and dashes are dropped from both; a password is sent as typed.
+fn mfa_answer(kind: &str, typed: &str) -> String {
+    match kind {
+        "totp" | "backup" => typed.chars().filter(|c| !c.is_whitespace() && *c != '-').collect(),
+        _ => typed.to_string(),
+    }
+}
+
+#[test]
+fn mfa_codes_drop_grouping_but_passwords_do_not() {
+    assert_eq!(mfa_answer("totp", " 123 456 "), "123456");
+    assert_eq!(mfa_answer("backup", "abcd-1234"), "abcd1234");
+    assert_eq!(mfa_answer("password", " pass word "), " pass word ");
+}
+
 /// A group label inside a section (Discord: 16 px semibold, e.g. "Default Themes").
 fn subheading(ui: &mut Ui, t: &Theme, text: &str) {
     ui.add_space(8.0);
@@ -630,7 +647,7 @@ impl RustCord {
     }
 
     /// Change one of your Discord settings (shown at once, saved in the background).
-    fn set_discord_setting(&mut self, key: &str, value: Value) {
+    pub(crate) fn set_discord_setting(&mut self, key: &str, value: Value) {
         if let Some(l) = value.as_str().filter(|_| key == "locale") {
             discord::http::set_account_locale(l);
         }
@@ -1241,8 +1258,17 @@ impl RustCord {
             ui.spinner();
             return;
         };
-        let profile = self.profiles.get(&(me.id, None)).and_then(|r| r.as_ref().ok()).cloned();
-        self.want_profile(me.id, None);
+        // The boxes start from your profile, so wait for it: boxes filled
+        // before it arrived stayed empty, and saving them erased your
+        // pronouns and bio.
+        let profile = match self.profiles.get(&(me.id, None)) {
+            Some(r) => r.as_ref().ok().cloned(),
+            None => {
+                self.want_profile(me.id, None);
+                ui.spinner();
+                return;
+            }
+        };
         // Edit buffers live in egui memory until saved.
         let id = egui::Id::new("settings_profile_edit");
         let mut edit: (String, String, String) = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| {
@@ -1288,7 +1314,18 @@ impl RustCord {
                 ui.add_space(8.0);
                 let name = if edit.0.trim().is_empty() { me.username.clone() } else { edit.0.clone() };
                 ui.label(RichText::new(name).font(strong(20.0)).color(t.header_primary));
-                ui.label(RichText::new(&me.username).size(14.0).color(t.text_normal));
+                // "username • pronouns" on one row, as Discord's profile editor
+                // shows them (14 px, a 4 px dot 7 px from each), the pronouns as typed.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(&me.username).size(14.0).color(t.header_primary));
+                    let pronouns = edit.1.trim();
+                    if !pronouns.is_empty() {
+                        let (d, _) = ui.allocate_exact_size(vec2(6.0, 18.0), Sense::hover());
+                        ui.painter().circle_filled(d.center(), 2.0, t.text_normal);
+                        ui.label(RichText::new(pronouns).size(14.0).color(t.header_primary));
+                    }
+                });
             });
         });
         let original = (
@@ -1311,10 +1348,8 @@ impl RustCord {
                             if edit.1 != original.1 || edit.2 != original.2 {
                                 self.api("us:profile-patch", reqwest::Method::PATCH, "/users/@me/profile", Some(json!({ "pronouns": edit.1, "bio": edit.2 })));
                             }
-                            self.profiles.remove(&(me.id, None));
-                            self.profile_requested.remove(&(me.id, None));
                         }
-                        if ui.add(egui::Label::new(RichText::new("Reset").size(14.0).color(t.header_primary)).selectable(false).sense(Sense::click())).clicked() {
+                        if ui.add(egui::Label::new(RichText::new("Reset").size(14.0).color(t.header_primary)).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             edit = original.clone();
                         }
                     });
@@ -1328,6 +1363,12 @@ impl RustCord {
                         if !u.username.is_empty() {
                             self.store.me = Some(u);
                         }
+                    }
+                    // Fetched again once Discord has it, not when Save is pressed
+                    // (an earlier answer would hold the old pronouns and bio).
+                    if tag == "us:profile-patch" {
+                        self.profiles.remove(&(me.id, None));
+                        self.profile_requested.remove(&(me.id, None));
                     }
                     self.toast("Profile saved.", false);
                     ui.data_mut(|d| d.remove::<(String, String, String)>(id));
@@ -1557,7 +1598,8 @@ impl RustCord {
         }
         if verify {
             if let Some((ticket, _)) = self.account_edit.mfa.clone() {
-                let (kind, data) = (self.account_edit.mfa_kind.clone(), self.account_edit.mfa_data.trim().to_string());
+                let kind = self.account_edit.mfa_kind.clone();
+                let data = mfa_answer(&kind, &self.account_edit.mfa_data);
                 self.account_edit.error = None;
                 self.account_request(Some((ticket, kind, data)));
             }
@@ -2633,7 +2675,8 @@ impl RustCord {
         let at = (self.prefs.saturation.clamp(0.0, 1.0) * 10.0).round() as usize;
         if let Some(i) = marks_slider(ui, t, "Saturation", "Reduce the saturation of colours within the app, for those with colour sensitivities. This does not affect the saturation of images, videos, role colours or other user content.", &["0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%"], at) {
             self.prefs.saturation = i as f32 / 10.0;
-            crate::features::save_prefs(self.config_dir.as_deref(), &self.prefs);
+            // (Through apply_prefs too, so role colours follow at once.)
+            self.save_prefs();
             self.apply_theme();
         }
         if let Some(v) = toggle_row(ui, t, "Apply saturation setting to custom colours", "Apply the above setting to custom colour choices, like role colours.", self.prefs.saturation_custom) {
@@ -2759,6 +2802,11 @@ impl RustCord {
             } else {
                 note(ui, t, "Clicking X closes RustCord: this desktop doesn't show notification-area icons.");
             }
+            if cfg!(windows) {
+                if let Some(v) = toggle_row(ui, t, "Use Windows' Title Bar", "Show Windows' own title bar and window frame instead of RustCord's. Some older graphics drivers draw RustCord's out of place (a black bar at the top, clicks landing below the pointer); RustCord switches by itself when it sees that.", self.native_frame) {
+                    self.set_windows_title_bar(ui.ctx(), v);
+                }
+            }
         }
         section(ui, t, general, "Custom Keybinds");
         note(ui, t, "Keybinds are custom keyboard shortcuts that let you perform specific actions without needing to click through menus. The Push to Talk shortcut works in any app.");
@@ -2795,7 +2843,7 @@ impl RustCord {
 
     fn language_tab(&mut self, ui: &mut Ui, t: &Theme) {
         section(ui, t, 0, "Select a Language");
-        note(ui, t, "Choose the language Discord uses for your account, in its official apps and emails.");
+        note(ui, t, "Choose the language Discord uses for your account, in its official apps and emails. RustCord itself is only in English for now: this doesn't change its own menus and buttons.");
         if self.settings_ready(ui, t) {
             let current = self.setting_value("locale").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "en-US".into());
             let label = LOCALES.iter().find(|(k, _)| *k == current).map(|(_, l)| *l).unwrap_or(current.as_str()).to_string();
@@ -2987,7 +3035,7 @@ impl RustCord {
                 if let Some(c) = &e.crashed {
                     ui.colored_label(t.danger, c);
                 }
-                ui.label(RichText::new(format!("by {}", e.meta.authors.join(", "))).size(11.5).color(t.text_muted));
+                ui.label(RichText::new(format!("by {}", e.meta.authors.join(" & "))).size(11.5).color(t.text_muted));
                 if !e.settings.defs().is_empty() {
                     CollapsingHeader::new(RichText::new("Settings").color(t.header_secondary)).id_salt(("plugin_settings", i)).show(ui, |ui| {
                         for def in e.settings.defs() {
@@ -3013,7 +3061,7 @@ impl RustCord {
         ui.label(
             RichText::new(
                 "Load a Vencord / BetterDiscord theme from a URL or a local .css file. RustCord applies the theme's \
-                 colour variables (--background-primary, --text-normal, --brand-experiment, …).",
+                 colour variables (--background-primary, --text-normal, --brand-experiment, …) and the font it names, if it's installed on this PC.",
             )
             .color(t.text_muted),
         );
@@ -3057,6 +3105,10 @@ impl RustCord {
                     ui.end_row();
                 }
             });
+            // The font it names, once looked up (#45).
+            if let Some(status) = crate::style::theme_font_status() {
+                ui.label(RichText::new(status).size(12.0).color(t.text_muted));
+            }
             if !report.warnings.is_empty() {
                 CollapsingHeader::new(format!("{} variables couldn't be translated", report.warnings.len())).id_salt("theme_warnings").show(ui, |ui| {
                     for w in &report.warnings {
@@ -3068,7 +3120,7 @@ impl RustCord {
 
         divider(ui, t);
         subheading(ui, t, "QuickCSS");
-        ui.label(RichText::new("Variables set here override the theme, e.g.  :root { --brand-experiment: #e8590c; }").color(t.text_muted));
+        ui.label(RichText::new("Variables and fonts set here override the theme, e.g.  :root { --brand-experiment: #e8590c; --font-primary: Arial; }").color(t.text_muted));
         ui.add(TextEdit::multiline(&mut self.quick_css_input).code_editor().desired_rows(8).desired_width(f32::INFINITY));
         if ui.button("Apply QuickCSS").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.save_quick_css();

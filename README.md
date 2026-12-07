@@ -53,6 +53,10 @@ administrator rights needed.
 - Needs a 64-bit distribution from 2022 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch…)
   with WebKitGTK 4.1 for the login page: `sudo apt install libwebkit2gtk-4.1-0` on Ubuntu/Debian,
   `sudo dnf install webkit2gtk4.1` on Fedora, `sudo pacman -S webkit2gtk-4.1` on Arch.
+- Your login is kept in your desktop's keyring (GNOME Keyring or KDE Wallet). Some desktops,
+  such as Lubuntu's, don't run one: `install.sh` says so, and without one RustCord asks you to
+  log in at every start. `sudo apt install gnome-keyring libpam-gnome-keyring` and logging out
+  and back in fixes that on Ubuntu/Debian.
 - Chat, voice calls and everything else work; Go Live screen sharing and the camera are
   Windows-only for now. On a Wayland desktop RustCord runs through XWayland.
 - RustCord has a notification-area icon, and closing the window leaves it running there, as
@@ -239,9 +243,9 @@ GitHub uses for the releases, and starts the app on a Mac to check it.
   echo cancellation (WebRTC's AEC3), ping stats and automatic rejoin
 - Per-person volume (0–200 %) and local mute, plus server mute, deafen and disconnect with permissions
 - Camera video in calls
-- Go Live: share a screen or window at 720p, 1080p or source quality, 15–60 fps, with audio on
-  Windows 11; watch other people's streams, up to four at once, each playing in its tile, or one
-  on the stage with the call below it
+- Go Live: share a screen or window at 720p, 1080p or source quality, 15–60 fps, with audio
+  (Windows 10 version 2004 or newer); watch other people's streams, up to four at once, each
+  playing in its tile, or one on the stage with the call below it
 - Soundboard: every server's sounds and Discord's, and you hear the ones others play
 - End-to-end encrypted calls (Discord's DAVE protocol)
 
@@ -284,13 +288,30 @@ native hooks at the same points instead, and popular plugins are ported to them 
 | SilentTyping | SilentTyping | Others don't see "is typing…" from you. |
 | NoReplyMention | NoReplyMention | Replies start with "@" off, so they don't ping the author unless you turn it on. Ignore list for channels. |
 | TextReplace | TextReplace | Your own `find => replace` rules, run on your messages before they're sent (and edits, if you like). |
+| SendTimestamps | SendTimestamps | Write `HH:MM` in a message and it becomes a live Discord timestamp for today, or tomorrow if the time has passed. |
+| MemberCount | MemberCount | How many people a server has, and how many are online, in its server-list tooltip and at the top of the member list. |
+| PlatformIndicators | PlatformIndicators | Which devices people are on (desktop, mobile, web or console), beside their names in the member list, DMs and chat. |
+| AnonymiseFileNames | AnonymiseFileNames | Files you upload get a new name (random letters, one you choose, or the time), keeping the extension and spoiler mark. |
+| Unindent | Unindent | Code blocks you send or edit lose the indentation every line shares. |
+| ReverseImageSearch | ReverseImageSearch | "Reverse Image Search" in a picture's message menu opens it in Google Lens, Yandex, TinEye, Bing, SauceNAO or IQDB. |
+| Translate | Translate | "Translate" in a message's menu opens its text in Google Translate, in your language. RustCord itself sends nothing. |
+| SilentMessageToggle | SilentMessageToggle | While it's on, your messages go out silently, like `@silent`. |
+| ReadAllNotificationsButton | ReadAllNotificationsButton | "Read All" under Home marks every server as read. |
+| ShowMeYourName | ShowMeYourName | Usernames beside (or instead of) nicknames in chat. |
+| TypingIndicator | TypingIndicator | Dots after a channel's name while someone types in it; who, in the tooltip. |
+| CallTimer | CallTimer | "Connected for 1:02:03" in the Voice Connected panel. |
+| AlwaysTrust | AlwaysTrust | Links to other sites open without the "Leaving RustCord" prompt. Off unless you switch it on. |
+| NoBlockedMessages | NoBlockedMessages | Messages from people you've blocked (and, if you like, ignored) aren't shown, and don't count as missed. |
+| BetterNsfwTag | (none) | An NSFW badge after the name of age-restricted channels. |
+| GameActivityToggle | GameActivityToggle | A button beside Mute and Deafen that turns "Share my activity" on and off. |
 
 Plugins are switched on and configured in **⚙ → Rencord Plugins**. A plugin that crashes is
 turned off instead of taking RustCord down.
 
 **Themes:** ⚙ → **Themes** takes a Vencord/BetterDiscord theme URL or a local `.css` file, plus
-QuickCSS. Rencord resolves the theme's CSS variables and maps its colours onto RustCord (layout
-rules, fonts and background images don't carry over).
+QuickCSS. Rencord resolves the theme's CSS variables and maps its colours onto RustCord. The font
+a theme names (`font-family` on `*`, `body` or `:root`, or `--font-primary` / `--font-code`) is
+used when it's installed on the PC; layout rules and background images don't carry over.
 
 <details>
 <summary><b>Writing a plugin</b></summary>
@@ -342,6 +363,8 @@ are declared with `SettingDef::{bool, text, select}` and RustCord draws their UI
 - **No telemetry:** RustCord sends none and doesn't call Discord's tracking endpoints.
 - **Blending in:** it presents itself to Discord as Discord's own web client, and paces its
   requests like it, because clients that stand out risk being flagged by Discord's anti-spam.
+  That includes your PC's language and time zone, which Discord's login page sends anyway: a
+  login that changes them a second after sign-in is one Discord ends.
 - **Local data:** so your account opens instantly, a snapshot of it (servers, channels, DMs,
   friends, read states; never the token) and the newest messages of recently opened channels
   are kept in `%LOCALAPPDATA%\RustCord`, encrypted for your Windows account, and deleted when
@@ -436,6 +459,15 @@ ever sees it.
 Both, as experimental builds (see [Downloads](#downloads)), macOS on Apple Silicon and Intel.
 Everything but Go Live screen sharing and the camera; on macOS also no video attachments,
 desktop notifications or spell checking yet.
+
+</details>
+
+<details>
+<summary><b>There's a black bar at the top and clicks land below the pointer</b></summary>
+
+Some older graphics drivers (often Intel HD Graphics on Windows) draw a window without Windows'
+frame in the wrong place. RustCord checks for this when it starts and switches to Windows' own
+title bar by itself; you can also switch it in Settings → System → Use Windows' Title Bar.
 
 </details>
 

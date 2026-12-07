@@ -45,6 +45,7 @@ pub mod switch_accounts;
 pub mod moderation;
 pub mod guild_menu;
 pub mod channel_menu;
+pub mod user_guild_settings;
 pub mod group_dm;
 pub mod autoscroll;
 pub mod add_server;
@@ -118,9 +119,9 @@ impl RustCord {
                 let bar = ui.max_rect();
                 paint_theme_surface(ctx, ui.painter(), bar, 0.0, surface::FRAME, &t);
                 // Window buttons. macOS has the window's own traffic lights,
-                // at the left end instead.
+                // at the left end instead; Windows' own title bar has its own.
                 let mut x = bar.right();
-                let own_buttons = if cfg!(target_os = "macos") { 0 } else { 3 };
+                let own_buttons = if cfg!(target_os = "macos") || self.native_frame { 0 } else { 3 };
                 for (tip, cmd) in [("Close", 0), (if maximized { "Restore" } else { "Maximize" }, 1), ("Minimize", 2)].into_iter().take(own_buttons) {
                     let r = Rect::from_min_max(pos2(x - 46.0, bar.top()), pos2(x, bar.bottom()));
                     x -= 46.0;
@@ -213,14 +214,18 @@ impl RustCord {
                         self.backend.send(crate::backend::Command::FetchMentions);
                     }
                 }
-                // Drag area (everything else).
-                let drag = Rect::from_min_max(pos2(left, bar.top()), pos2(x, bar.bottom()));
-                let d = ui.interact(drag, egui::Id::new("title_drag"), Sense::click_and_drag());
-                if d.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-                if d.double_clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                // Drag area (everything else). Under Windows' title bar this
+                // is Discord's bar as a browser shows it: it doesn't move the
+                // window.
+                if !self.native_frame {
+                    let drag = Rect::from_min_max(pos2(left, bar.top()), pos2(x, bar.bottom()));
+                    let d = ui.interact(drag, egui::Id::new("title_drag"), Sense::click_and_drag());
+                    if d.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if d.double_clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                    }
                 }
                 // Where you are, centred.
                 // Discord: 14 px medium, a 16 px icon (4 px corners) 8 px before it.
@@ -251,9 +256,10 @@ impl RustCord {
     }
 
     /// Frameless windows need their own resize handles at the edges. (macOS
-    /// windows keep their frame, which resizes them.)
+    /// windows, and Windows ones with Windows' own title bar, keep their
+    /// frame, which resizes them.)
     fn resize_edges(&self, ctx: &egui::Context) {
-        if cfg!(target_os = "macos") || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        if cfg!(target_os = "macos") || self.native_frame || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             return;
         }
         let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
@@ -421,6 +427,7 @@ impl RustCord {
         self.share_picker_ui(ctx);
         self.stream_card_ui(ctx);
         self.watching_fullscreen_ui(ctx);
+        self.camera_fullscreen_ui(ctx);
         self.server_settings_ui(ctx);
         self.quest_video_ui(ctx);
         self.account_menu_ui(ctx);
@@ -498,9 +505,11 @@ impl RustCord {
     }
 
     /// The floating user panel's height (Discord's --custom-app-panels-height):
-    /// the 56 px account row inside a 1 px border, plus "Voice Connected" in a call.
+    /// the 56 px account row inside a 1 px border, plus "Voice Connected" in a
+    /// call (a line more with Rencord's CallTimer).
     pub fn user_panel_height(&self) -> f32 {
-        let voice = if self.voice.is_some() { 88.0 } else { 0.0 };
+        let timer = if self.call_timer_since().is_some() { crate::voice_call::CALL_TIMER_LINE } else { 0.0 };
+        let voice = if self.voice.is_some() { crate::voice_call::VOICE_PANEL_H + timer } else { 0.0 };
         58.0 + voice + self.spotify_panel_height()
     }
 
@@ -554,7 +563,7 @@ impl RustCord {
 
     /// While files are dragged over the window: "Upload to #channel".
     fn drop_overlay(&self, ctx: &egui::Context) {
-        if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+        if ctx.input(|i| i.raw.hovered_files.is_empty()) || self.bot_modal.is_some() {
             return;
         }
         let Some(ch) = self.current_channel else { return };
@@ -725,7 +734,8 @@ pub fn time_fmt() -> &'static str {
     if hour24() {
         "%H:%M"
     } else {
-        "%I:%M %P"
+        // Discord's: "5:51 PM", not "05:51 pm".
+        "%-I:%M %p"
     }
 }
 
@@ -2033,6 +2043,115 @@ pub fn paint_status_dot(ui: &Ui, center: egui::Pos2, r: f32, status: &str, ring:
     }
 }
 
+fn active_platforms(client: &discord::model::ClientStatus) -> Vec<(u8, &'static str, &str)> {
+    let mut out = Vec::new();
+    for (kind, label, status) in [
+        (0u8, "Desktop", client.desktop.as_deref()),
+        (1u8, "Mobile", client.mobile.as_deref()),
+        (2u8, "Web", client.web.as_deref()),
+        (3u8, "Console", client.embedded.as_deref()),
+    ] {
+        if let Some(st) = status.filter(|s| *s != "offline" && !s.is_empty()) {
+            out.push((kind, label, st));
+        }
+    }
+    out
+}
+
+fn paint_platform_icon(p: &egui::Painter, rect: Rect, kind: u8, color: Color32) {
+    let c = rect.center();
+    let s = Stroke::new(1.3_f32, color);
+    match kind {
+        // Desktop monitor.
+        0 => {
+            let screen = Rect::from_center_size(pos2(c.x, c.y - 1.2), vec2(10.0, 7.0));
+            p.rect_stroke(screen, 1.5, s);
+            p.line_segment([pos2(c.x, screen.bottom()), pos2(c.x, screen.bottom() + 2.0)], s);
+            p.line_segment([pos2(c.x - 2.8, screen.bottom() + 2.0), pos2(c.x + 2.8, screen.bottom() + 2.0)], s);
+        }
+        // Mobile phone.
+        1 => {
+            let body = Rect::from_center_size(c, vec2(6.5, 10.5));
+            p.rect_stroke(body, 1.5, s);
+            p.circle_filled(pos2(c.x, body.bottom() - 1.8), 0.75, color);
+        }
+        // Web globe.
+        2 => {
+            let r = 4.8;
+            p.circle_stroke(c, r, s);
+            p.line_segment([pos2(c.x - r, c.y), pos2(c.x + r, c.y)], s);
+            p.line_segment([pos2(c.x, c.y - r), pos2(c.x, c.y + r)], s);
+        }
+        // Console controller.
+        _ => {
+            let body = Rect::from_center_size(c, vec2(10.5, 6.5));
+            p.rect_stroke(body, 2.5, s);
+            p.circle_filled(pos2(c.x - 2.3, c.y), 0.85, color);
+            p.circle_filled(pos2(c.x + 2.3, c.y - 0.7), 0.7, color);
+            p.circle_filled(pos2(c.x + 2.3, c.y + 0.9), 0.7, color);
+        }
+    }
+}
+
+/// Paints active platform icons at `(x, y)` inside an existing painter and returns width used.
+pub(crate) fn paint_platform_indicators(
+    ui: &Ui,
+    painter: &egui::Painter,
+    x: f32,
+    y: f32,
+    client: &discord::model::ClientStatus,
+    color_by_status: bool,
+    muted: Color32,
+    resp: &Response,
+) -> f32 {
+    let active = active_platforms(client);
+    if active.is_empty() {
+        return 0.0;
+    }
+    const SIZE: f32 = 12.0;
+    const GAP: f32 = 3.0;
+    let total_w = active.len() as f32 * SIZE + (active.len().saturating_sub(1)) as f32 * GAP;
+    let strip = Rect::from_min_size(pos2(x, y - SIZE / 2.0), vec2(total_w, SIZE));
+    let mut cx = x;
+    for &(kind, _, st) in &active {
+        let r = Rect::from_min_size(pos2(cx, y - SIZE / 2.0), vec2(SIZE, SIZE));
+        let col = if color_by_status { status_color(st) } else { muted };
+        paint_platform_icon(painter, r, kind, col);
+        cx += SIZE + GAP;
+    }
+    if ui.rect_contains_pointer(strip) {
+        let tip = active.iter().map(|(_, name, st)| format!("{name}: {st}")).collect::<Vec<_>>().join(" · ");
+        resp.clone().on_hover_text(tip);
+    }
+    total_w
+}
+
+/// Inline platform icons for `ui.horizontal` message headers.
+pub(crate) fn platform_indicators_ui(
+    ui: &mut Ui,
+    client: &discord::model::ClientStatus,
+    color_by_status: bool,
+    muted: Color32,
+) {
+    let active = active_platforms(client);
+    if active.is_empty() {
+        return;
+    }
+    const SIZE: f32 = 12.0;
+    const GAP: f32 = 3.0;
+    let total_w = active.len() as f32 * SIZE + (active.len().saturating_sub(1)) as f32 * GAP;
+    let (strip, resp) = ui.allocate_exact_size(vec2(total_w, SIZE), Sense::hover());
+    let mut cx = strip.left();
+    for &(kind, _, st) in &active {
+        let r = Rect::from_min_size(pos2(cx, strip.center().y - SIZE / 2.0), vec2(SIZE, SIZE));
+        let col = if color_by_status { status_color(st) } else { muted };
+        paint_platform_icon(ui.painter(), r, kind, col);
+        cx += SIZE + GAP;
+    }
+    let tip = active.iter().map(|(_, name, st)| format!("{name}: {st}")).collect::<Vec<_>>().join(" · ");
+    resp.on_hover_text(tip);
+}
+
 /// Server-icon text for guilds without an icon: "Rust Lounge" → "RL".
 pub fn acronym(name: &str) -> String {
     let a: String = name
@@ -2191,10 +2310,16 @@ pub fn ctx_menu_border(t: &Theme) -> Color32 {
 /// Discord's red menu label (Block, Leave, Delete…).
 pub const MENU_DANGER: Color32 = Color32::from_rgb(251, 155, 152);
 
+/// A [`ctx_row`] right slot left empty for a checkbox or radio the caller
+/// paints there (the row is then 36 px tall, like Discord's).
+pub const CTX_CONTROL: &str = "";
+
 /// One context-menu row as Discord draws it: label in 14/18 medium,
 /// text-strong (red for danger); an optional 20 px icon 8 px in on the left
-/// (text-subtle, white while hovered) and an optional glyph on the right;
-/// 34 px tall, 36 with an icon; hover fill mod 12 % with 4 px corners.
+/// (text-subtle, white while hovered) and an optional glyph on the right
+/// (`icon::CHEVRON`, a submenu arrow, is Discord's small caret in
+/// text-muted, white while hovered); 34 px tall, 36 with an icon; hover fill
+/// mod 12 % with 4 px corners.
 pub fn ctx_row(ui: &mut Ui, t: &Theme, left: Option<&str>, label: &str, right: Option<&str>, danger: bool, enabled: bool) -> Response {
     let h = if left.is_some() || right.is_some() { 36.0 } else { 34.0 };
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), dense(h)), if enabled { Sense::click() } else { Sense::hover() });
@@ -2219,9 +2344,20 @@ pub fn ctx_row(ui: &mut Ui, t: &Theme, left: Option<&str>, label: &str, right: O
     }
     let clip = ui.painter().with_clip_rect(r.with_max_x(r.right() - if right.is_some() { 32.0 } else { 8.0 }).intersect(ui.clip_rect()));
     clip.text(pos2(x, r.center().y), Align2::LEFT_CENTER, label, crate::style::medium(14.0), fg);
-    if let Some(g) = right {
-        let size = if g == icon::CHEVRON { 12.0 } else { 20.0 };
-        paint_icon(ui.painter(), Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(size, size)), g, icon_c);
+    if let Some(g) = right.filter(|g| *g != CTX_CONTROL) {
+        let slot = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(20.0, 20.0));
+        if g == icon::CHEVRON {
+            let c = if !enabled {
+                icon_c
+            } else if hovered {
+                Color32::WHITE
+            } else {
+                t.text_muted
+            };
+            paint_icon(ui.painter(), slot, icon::CHEVRON_SMALL_RIGHT, c);
+        } else {
+            paint_icon(ui.painter(), slot, g, icon_c);
+        }
     }
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)

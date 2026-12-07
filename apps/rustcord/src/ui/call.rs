@@ -188,7 +188,11 @@ impl RustCord {
         let main_right = full.right() - chat_w;
         let body = Rect::from_min_max(pos2(full.left() + 16.0, header.bottom() + 16.0), pos2(main_right - 16.0, full.bottom() - bar_h.max(16.0)));
         if in_call {
-            let tiles_area = if watching.is_some() { self.watching_stage(ui, &t, body) } else { body };
+            let mut tiles_area = if watching.is_some() { self.watching_stage(ui, &t, body) } else { body };
+            // No stream on the stage: a focused camera can have it.
+            if tiles_area == body {
+                tiles_area = self.camera_stage(ui, body);
+            }
             invite |= self.call_tiles(ui, &t, tiles_area, channel, gid, can_invite && watching.is_none());
             self.call_controls(ui, &t, Rect::from_min_max(pos2(full.left(), full.bottom() - bar_h), pos2(main_right, full.bottom())), can_invite);
         } else {
@@ -303,7 +307,7 @@ impl RustCord {
                     .unwrap_or_else(|| rgb(TILE_COLORS[(id.0 >> 22) as usize % TILE_COLORS.len()]));
                 // Animated banners stay still here: a call can run for hours.
                 let banner = profile.and_then(|p| p.banner_url()).map(|u| u.replace(".gif", ".png"));
-                let flags = self.store.voice_flags.get(&id).copied().unwrap_or_default();
+                let flags = self.store.voice_flags_in(channel, id);
                 let (muted, deafened) = if Some(id) == me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
                 let me_tile = Some(id) == me;
                 let streaming = !ringing && if me_tile { self.go_live.as_ref().is_some_and(|g| g.channel == channel) } else { flags.streaming };
@@ -414,7 +418,7 @@ impl RustCord {
             });
         }
         if let Some((uid, at)) = menu {
-            self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid), Rect::from_min_size(at, vec2(1.0, 1.0)));
+            self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid, channel), Rect::from_min_size(at, vec2(1.0, 1.0)));
         }
         if let Some((i, at)) = clicked {
             if watched.iter().any(|(s, _)| *s == tiles[i].id) {
@@ -422,6 +426,9 @@ impl RustCord {
                 self.focus_stream(Some(tiles[i].id));
             } else if tiles[i].streaming && !tiles[i].me {
                 self.watch_from_list(tiles[i].id, channel);
+            } else if tiles[i].preview.is_some() {
+                // A camera: onto the stage, as in Discord (its menu still has Profile).
+                self.focus_camera(tiles[i].id);
             } else if let Some(user) = tiles[i].user.clone() {
                 self.open_profile(user, gid, at + vec2(12.0, -60.0));
             }
@@ -494,7 +501,8 @@ impl RustCord {
     fn call_controls(&mut self, ui: &mut Ui, t: &Theme, bar: Rect, can_invite: bool) {
         use super::voice_menu::{chevron, left_half, right_half, VoiceMenuKind, MUTED_RED};
         self.voice_ui.menu_drawn = ui.ctx().cumulative_pass_nr();
-        let muted = self.self_mute || self.self_deaf;
+        let server_mute = self.server_muted_me().0;
+        let muted = self.self_mute || self.self_deaf || server_mute;
         let cy = bar.center().y;
         let (btn, gap, pad) = (40.0, 8.0, 4.0);
         let group1_w = btn + 1.0 + 20.0 + pad * 2.0;
@@ -526,7 +534,7 @@ impl RustCord {
         let color = if muted { MUTED_RED } else { Color32::WHITE };
         ui.painter().text(mic.center(), Align2::CENTER_CENTER, if muted { MIC_OFF } else { icon::MIC }, icon_font(20.0), color);
         ui.painter().text(nub.center(), Align2::CENTER_CENTER, chevron(open), icon_font(10.0), color);
-        if mr.on_hover_text(if muted { "Unmute" } else { "Mute" }).clicked() {
+        if mr.on_hover_text(if server_mute { "Server Muted" } else if muted { "Unmute" } else { "Mute" }).clicked() {
             self.toggle_self_mute();
         }
         let group_rect = mic.union(nub);
@@ -613,7 +621,21 @@ impl RustCord {
                 }
             }
         }
-        if let Some((streamer, volume, fullscreen)) = focused {
+        if self.camera.focused.is_some() {
+            // A camera on the stage: full screen, and back to the grid.
+            let full = Rect::from_center_size(pos2(bar.right() - 34.0, cy), vec2(40.0, 40.0));
+            let on = self.camera.fullscreen;
+            let (glyph, tip) = if on { (crate::golive::EXIT_FULLSCREEN, "Exit Full Screen") } else { (crate::golive::FULLSCREEN, "Full Screen") };
+            if round_button(ui, full, egui::Id::new("call_camera_fullscreen"), Color32::TRANSPARENT, overlay(0.16), glyph, 17.0, t.header_primary, tip).clicked() {
+                self.toggle_camera_fullscreen();
+            }
+            let lay = Rect::from_center_size(pos2(bar.right() - 80.0, cy), vec2(40.0, 40.0));
+            if round_button(ui, lay, egui::Id::new("call_camera_grid"), Color32::TRANSPARENT, overlay(0.16), "", 17.0, t.header_primary, "Grid View").clicked() {
+                self.camera.focused = None;
+            }
+            let icon = super::add_server::tinted_svg("grid-square", include_bytes!("../../assets/call/grid-square.svg"), t.header_primary);
+            egui::Image::new(icon).fit_to_exact_size(vec2(20.0, 20.0)).paint_at(ui, Rect::from_center_size(lay.center(), vec2(20.0, 20.0)));
+        } else if let Some((streamer, volume, fullscreen)) = focused {
             // Right end: stream volume (click for the slider), full screen and,
             // while a stream is on the stage, Discord's grid view.
             let full = Rect::from_center_size(pos2(bar.right() - 34.0, cy), vec2(40.0, 40.0));
@@ -871,7 +893,12 @@ impl RustCord {
         if in_call && (self.watching.iter().any(|w| w.channel == channel) || self.go_live.as_ref().is_some_and(|g| g.channel == channel) || self.camera.on.is_some()) {
             return true;
         }
-        self.store.voice.get(&channel).is_some_and(|users| users.iter().any(|id| self.store.voice_flags.get(id).is_some_and(|f| f.streaming || f.video)))
+        self.store.voice.get(&channel).is_some_and(|users| {
+            users.iter().any(|id| {
+                let f = self.store.voice_flags_in(channel, *id);
+                f.streaming || f.video
+            })
+        })
     }
 
     /// Discord's call area above a DM's messages: everyone in the DM (in the call, being
@@ -953,7 +980,7 @@ impl RustCord {
                     p.circle_stroke(av.center(), size / 2.0 + 3.0, Stroke::new(2.0_f32, VOICE_GREEN.gamma_multiply(s)));
                 }
                 if presence == Presence::InCall {
-                    let flags = self.store.voice_flags.get(id).copied().unwrap_or_default();
+                    let flags = self.store.voice_flags_in(channel, *id);
                     let (muted, deafened) = if is_me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
                     if muted || deafened {
                         let badge = pos2(av.right() - 8.0, av.bottom() - 8.0);
@@ -991,7 +1018,7 @@ impl RustCord {
                 p.text(pos2(stage.center().x, stage.center().y + size / 2.0 + 22.0), Align2::CENTER_CENTER, status, FontId::proportional(13.0), rgba(255, 255, 255, 170));
             }
             if let Some((uid, at)) = menu {
-                self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid), Rect::from_min_size(at, vec2(1.0, 1.0)));
+                self.toggle_voice_menu(super::voice_menu::VoiceMenuKind::User(uid, channel), Rect::from_min_size(at, vec2(1.0, 1.0)));
             } else if let Some((user, at)) = open {
                 self.open_profile(user, None, at + vec2(12.0, 0.0));
             }
