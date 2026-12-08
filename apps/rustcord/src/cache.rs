@@ -97,10 +97,11 @@ mod seal {
 pub fn make_folders_private() {
     #[cfg(unix)]
     {
-        if let Some(d) = directories::ProjectDirs::from("dev", "RustCord", "RustCord") {
-            for root in [d.cache_dir(), d.config_dir()] {
-                make_private(root);
-            }
+        if let Some(root) = cache_root() {
+            make_private(&root);
+        }
+        if let Some(root) = crate::accounts::config_dir() {
+            make_private(&root);
         }
     }
 }
@@ -120,8 +121,8 @@ pub fn remove_stale() {
     // API responses saved by the RUSTCORD_DUMP_API developer hook (account
     // data, in plain JSON): gone unless that hook is in use right now.
     if crate::diagnostics::dev_var_os("RUSTCORD_DUMP_API").is_none() {
-        if let Some(d) = directories::ProjectDirs::from("dev", "RustCord", "RustCord") {
-            remove_tree(&d.config_dir().join("api-dump"));
+        if let Some(dir) = crate::accounts::config_dir() {
+            remove_tree(&dir.join("api-dump"));
         }
     }
     let Some(root) = cache_root() else { return };

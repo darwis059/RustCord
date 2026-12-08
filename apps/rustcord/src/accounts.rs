@@ -45,8 +45,23 @@ pub struct Saved {
     pub active: Option<Id>,
 }
 
+/// Use an existing `config` directory beside the executable for this run.
 pub fn config_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("dev", "RustCord", "RustCord").map(|d| d.config_dir().to_path_buf())
+    static CONFIG_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CONFIG_DIR
+        .get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let config = dir.join("config");
+                    if config.is_dir() {
+                        return Some(config);
+                    }
+                }
+            }
+            directories::ProjectDirs::from("dev", "RustCord", "RustCord")
+                .map(|d| d.config_dir().to_path_buf())
+        })
+        .clone()
 }
 
 /// The account's own config folder (its place in the app, its last status).

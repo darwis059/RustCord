@@ -151,8 +151,8 @@ struct Installed {
 /// own `fonts` folder.
 fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(d) = directories::ProjectDirs::from("dev", "RustCord", "RustCord") {
-        dirs.push(d.config_dir().join("fonts"));
+    if let Some(dir) = crate::accounts::config_dir() {
+        dirs.push(dir.join("fonts"));
     }
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
     if cfg!(windows) {

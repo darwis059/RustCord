@@ -130,6 +130,9 @@ shows what RustCord uses, live.
 <a id="quick-start"></a>
 ## 🛠️ Quick Start (build from source)
 
+To use a config directory beside the executable, create a folder named `config` there before launching RustCord.
+When the folder is absent, RustCord uses the usual user-profile config directory. Saved logins use the OS credential store.
+
 RustCord builds on Windows with the MSVC toolchain.
 
 **1. Install the tools** (once):

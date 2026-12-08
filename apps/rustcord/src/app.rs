@@ -591,8 +591,7 @@ impl RustCord {
         style::use_system_scroll_speed(&cc.egui_ctx);
         crate::spellcheck::install(&cc.egui_ctx);
 
-        let config_dir = directories::ProjectDirs::from("dev", "RustCord", "RustCord")
-            .map(|d| d.config_dir().to_path_buf());
+        let config_dir = crate::accounts::config_dir();
         let rencord = Rencord::load(config_dir.as_ref().map(|d| d.join("rencord.json")));
         let frequent = crate::features::load_frequent(config_dir.as_deref());
         let blocked_notice = !config_dir.as_ref().is_some_and(|d| d.join("blocked-notice-dismissed").exists());
@@ -1167,16 +1166,16 @@ impl RustCord {
                     for ended in self.logout_everywhere() {
                         let _ = ended.recv_timeout(deadline.saturating_duration_since(Instant::now()));
                     }
-                    if let Some(d) = directories::ProjectDirs::from("dev", "RustCord", "RustCord") {
-                        if let Ok(entries) = std::fs::read_dir(d.config_dir()) {
-                            for e in entries.flatten() {
-                                let p = e.path();
-                                if p.file_name().and_then(|n| n.to_str()) == Some("rustcord.log") {
-                                    continue;
-                                }
-                                crate::cache::remove_tree(&p);
+                    if let Some(entries) = self.config_dir.as_deref().and_then(|dir| std::fs::read_dir(dir).ok()) {
+                        for e in entries.flatten() {
+                            let p = e.path();
+                            if p.file_name().and_then(|n| n.to_str()) == Some("rustcord.log") {
+                                continue;
                             }
+                            crate::cache::remove_tree(&p);
                         }
+                    }
+                    if let Some(d) = directories::ProjectDirs::from("dev", "RustCord", "RustCord") {
                         crate::cache::remove_tree(d.cache_dir());
                     }
                     log::info!("tray: reset RustCord (settings and cache cleared)");
