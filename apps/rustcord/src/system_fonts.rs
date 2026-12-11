@@ -151,9 +151,7 @@ struct Installed {
 /// own `fonts` folder.
 fn font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = crate::accounts::config_dir() {
-        dirs.push(dir.join("fonts"));
-    }
+    dirs.extend(crate::paths::config_dir().map(|d| d.join("fonts")));
     let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
     if cfg!(windows) {
         dirs.push(std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), PathBuf::from).join("Fonts"));

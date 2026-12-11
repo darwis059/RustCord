@@ -14,11 +14,23 @@
 //! names itself and nothing more. The web client's integrity fields
 //! (`has_client_mods`, `launch_signature`, its launch ID) and its telemetry
 //! (the analytics `client_heartbeat_session_id`, and `client_app_state`:
-//! whether the window is focused) are deliberately not imitated, and the
-//! connection itself (TLS and HTTP/2 as Windows makes them, not as Chrome
-//! does) is RustCord's own, so Discord can tell RustCord from its own client
-//! if it looks. Keep it that way: the values below are read from the live
-//! web client, never invented.
+//! whether the window is focused) are deliberately not imitated. Keep it that
+//! way: the values below are read from the live web client, never invented.
+//!
+//! What a browser adds to every request on its own is sent too, because
+//! requests without it read as a script borrowing a browser's name: the
+//! client hints ([`client_hints`], which only restate the user agent's
+//! browser and version), the fetch metadata of a page calling its own API,
+//! and HTTP/2, which browsers use wherever the server offers it.
+//!
+//! So is the connection itself, for Discord's API: the TLS handshake and
+//! HTTP/2 settings of the browser named ([`browser_emulation`]). Fresh logins
+//! were ended about half a second after RustCord's first API request, even
+//! with all of the above (#153, #301), while the connection was still the
+//! system's (SChannel on Windows, OpenSSL on Linux) under a Chrome user agent:
+//! the one thing left that a browser's requests never look like. (The
+//! maintainer's decision, 2026-12-10; until then the connection was left as
+//! the system makes it.)
 //!
 //! A stale identity stands out too: Discord ships a new web build every day
 //! or two, and a client still claiming last month's build is a custom one.
@@ -42,11 +54,12 @@ use std::sync::RwLock;
 /// Chrome version advertised on Windows and Linux when the PC's own isn't
 /// known (stable on 2026-11-22).
 const CHROME_MAJOR: u32 = 156;
-/// Safari version advertised on macOS.
+/// Safari version advertised on macOS (and whose handshake
+/// [`browser_emulation`] uses there: change both together).
 const SAFARI_VERSION: &str = "18.5";
 /// Build number of the official web client when no newer one has been
-/// looked up (the stable web client's on 2026-12-04).
-pub const CLIENT_BUILD_NUMBER: u64 = 686_755;
+/// looked up (the stable web client's on 2026-12-10).
+pub const CLIENT_BUILD_NUMBER: u64 = 692_354;
 /// What IDENTIFY says this client can read (`capabilities`), as the web
 /// client sends it (2026-11-27). What each bit asks for, and what RustCord
 /// does with it, is listed in [`crate::gateway`].
@@ -240,6 +253,38 @@ pub fn user_agent() -> String {
     }
 }
 
+/// The client hints Chrome attaches to every request (`Sec-CH-UA`,
+/// `-Mobile`, `-Platform`), for the version [`user_agent`] names. None on
+/// macOS, where RustCord says it is Safari, which sends none.
+pub fn client_hints() -> Option<[(&'static str, String); 3]> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let platform = match std::env::consts::OS {
+        "windows" => "\"Windows\"",
+        _ => "\"Linux\"",
+    };
+    Some([("sec-ch-ua", chrome_brands(chrome_major())), ("sec-ch-ua-mobile", "?0".into()), ("sec-ch-ua-platform", platform.into())])
+}
+
+/// `Sec-CH-UA` for Chrome `major`, as Chromium builds it
+/// (components/embedder_support/user_agent_utils.cc): Chromium, Google Chrome
+/// and a made-up "GREASE" brand, whose name, version and place in the list
+/// all follow from the major version.
+fn chrome_brands(major: u32) -> String {
+    const CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+    const VERSIONS: [&str; 3] = ["8", "99", "24"];
+    const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let seed = major as usize;
+    let grease = format!("\"Not{}A{}Brand\";v=\"{}\"", CHARS[seed % 11], CHARS[(seed + 1) % 11], VERSIONS[seed % 3]);
+    let order = ORDERS[seed % 6];
+    let mut brands = [String::new(), String::new(), String::new()];
+    brands[order[0]] = grease;
+    brands[order[1]] = format!("\"Chromium\";v=\"{major}\"");
+    brands[order[2]] = format!("\"Google Chrome\";v=\"{major}\"");
+    brands.join(", ")
+}
+
 /// Gateway `identify.d.properties`, and the decoded `X-Super-Properties`.
 pub fn properties() -> serde_json::Value {
     serde_json::json!({
@@ -266,16 +311,66 @@ pub fn super_properties() -> String {
     STANDARD.encode(properties().to_string())
 }
 
+/// The `Accept-Encoding` of the browser [`user_agent`] names: Safari has no
+/// zstd.
+pub fn accept_encoding() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "gzip, deflate, br"
+    } else {
+        "gzip, deflate, br, zstd"
+    }
+}
+
 /// Headers a browser sends when it opens the gateway's WebSocket from
 /// discord.com (besides the handshake's own).
-pub fn websocket_headers() -> [(&'static str, String); 5] {
+pub fn websocket_headers() -> [(&'static str, String); 6] {
     [
-        ("user-agent", user_agent()),
-        ("origin", "https://discord.com".into()),
-        ("accept-language", accept_language()),
-        ("cache-control", "no-cache".into()),
-        ("pragma", "no-cache".into()),
+        ("Pragma", "no-cache".into()),
+        ("Cache-Control", "no-cache".into()),
+        ("User-Agent", user_agent()),
+        ("Origin", "https://discord.com".into()),
+        ("Accept-Encoding", accept_encoding().into()),
+        ("Accept-Language", accept_language()),
     ]
+}
+
+/// The order and spelling of the gateway handshake's headers, as Chrome
+/// writes them over HTTP/1.1, the handshake's own included. Cloudflare in
+/// front of the gateway answers 403 to a handshake from origin discord.com
+/// whose headers come in another order (Host last, as the HTTP library
+/// writes them by default), whatever the TLS handshake.
+pub const WEBSOCKET_HEADER_ORDER: [&str; 11] = [
+    "Host",
+    "Connection",
+    "Pragma",
+    "Cache-Control",
+    "User-Agent",
+    "Upgrade",
+    "Origin",
+    "Sec-WebSocket-Version",
+    "Accept-Encoding",
+    "Accept-Language",
+    "Sec-WebSocket-Key",
+];
+
+/// The TLS handshake and HTTP/2 settings of the browser [`user_agent`]
+/// names, for connections to discord.com: Chrome's on Windows and Linux,
+/// Safari's on macOS. The profile's own headers are left out: RustCord sends
+/// the web client's, with the version it names.
+///
+/// Chrome 149 is wreq-util's newest profile; every one of its Chrome profiles
+/// since 132 has the same handshake and settings, which is why one that is
+/// a few versions behind the user agent still matches it.
+pub(crate) fn browser_emulation() -> wreq_util::Emulation {
+    use wreq_util::{Emulation, Platform, Profile};
+    let (profile, platform) = if cfg!(target_os = "macos") {
+        (Profile::Safari18_5, Platform::MacOS)
+    } else if cfg!(target_os = "linux") {
+        (Profile::Chrome149, Platform::Linux)
+    } else {
+        (Profile::Chrome149, Platform::Windows)
+    };
+    Emulation::builder().profile(profile).platform(platform).headers(false).build()
 }
 
 /// The current stable web client's build number, read the way a browser
@@ -283,7 +378,8 @@ pub fn websocket_headers() -> [(&'static str, String); 5] {
 /// error-reporting one carries the build number. No token, nothing about
 /// the account; about 80 KB.
 pub async fn fetch_client_build_number() -> anyhow::Result<u64> {
-    let client = reqwest::Client::builder()
+    let client = wreq::Client::builder()
+        .emulation(browser_emulation())
         .user_agent(user_agent())
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
@@ -324,6 +420,22 @@ mod tests {
     fn identity_turn() -> std::sync::MutexGuard<'static, ()> {
         static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
         TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn the_connection_is_the_named_browsers() {
+        // browser_emulation picks wreq-util's Safari 18.5 profile on macOS.
+        assert_eq!(SAFARI_VERSION, "18.5", "browser_emulation's Safari profile names another version");
+    }
+
+    #[test]
+    fn the_gateway_handshake_has_every_header_in_the_browsers_order() {
+        // A header left out of the order would be written after Host and the
+        // rest, in the library's own place.
+        assert_eq!(WEBSOCKET_HEADER_ORDER[0], "Host");
+        for (name, _) in websocket_headers() {
+            assert!(WEBSOCKET_HEADER_ORDER.contains(&name), "{name} has no place in the handshake's order");
+        }
     }
 
     #[test]
@@ -398,5 +510,15 @@ mod tests {
         ] {
             assert_eq!(discord_locale_for(tag), want, "{tag}");
         }
+    }
+
+    #[test]
+    fn client_hint_brands_are_chromes() {
+        // What Chrome 120, 124 and 131 sent, and the GREASE brand Chromium 156
+        // names (read from the browser pane, 2026-12-07).
+        assert_eq!(chrome_brands(120), r#""Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120""#);
+        assert_eq!(chrome_brands(124), r#""Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99""#);
+        assert_eq!(chrome_brands(131), r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#);
+        assert_eq!(chrome_brands(156), r#""Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156""#);
     }
 }
