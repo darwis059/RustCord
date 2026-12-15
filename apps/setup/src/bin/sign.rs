@@ -1,8 +1,9 @@
-//! rustcord-sign: signs RustCord's installer for the auto-updater.
+//! rustcord-sign: signs RustCord's release downloads for the auto-updater.
 //!
 //! An installed RustCord updates itself (apps/rustcord/src/updater.rs), and
-//! runs a new installer only if it carries a signature made with RustCord's
-//! update key: `RustCordSetup-<version>.exe.sig`, published beside it. Taking
+//! installs a new version only if its download carries a signature made with
+//! RustCord's update key: `<download>.sig`, published beside it (the Windows
+//! installer, the Linux .tar.gz and the macOS .dmg each have one). Taking
 //! over the GitHub account or a release isn't enough to push code to every
 //! RustCord: the key never leaves the maintainer's PC. It's kept in a file
 //! sealed to their Windows account (DPAPI), outside the repository.
@@ -17,8 +18,9 @@
 //!
 //! The key file is `%USERPROFILE%\.rustcord-release\update-key` (not under
 //! AppData, which packaged apps see a copy of), or the file
-//! `RUSTCORD_UPDATE_KEY` names. build-installer.cmd signs with it when it's
-//! there.
+//! `RUSTCORD_UPDATE_KEY` names. build-installer.cmd signs the installer with
+//! it when it's there; sign-release-downloads.ps1 signs the Linux and macOS
+//! downloads that GitHub Actions attached to a draft release.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -108,8 +110,9 @@ fn sign(file: &str, version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What is signed: the version and the installer's SHA-256 (lowercase hex),
-/// so a signed installer can't be published again as another version. The
+/// What is signed: the version and the download's SHA-256 (lowercase hex),
+/// so a signed download can't be published again as another version. (The
+/// "RustCordSetup" prefix is the same for every download.) The
 /// updater builds the same text (`update_message` in updater.rs).
 fn update_message(version: &str, sha256: &str) -> String {
     format!("RustCordSetup {version} {sha256}")

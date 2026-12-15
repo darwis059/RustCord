@@ -6,7 +6,7 @@
 use crate::app::RustCord;
 use crate::backend::Command;
 use crate::features::AddServerRequest;
-use crate::style::{icon, icon_font, medium, Theme};
+use crate::style::{bold_font, icon, icon_font, medium, Theme};
 use discord::model::Id;
 use eframe::egui::{
     self, load::Bytes, pos2, text::LayoutJob, vec2, Align, Align2, Color32, FontFamily, FontId, ImageSource, Key, Order, Pos2, Rect, ScrollArea,
@@ -17,7 +17,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// The dialog's width, border included.
 const W: f32 = 444.0;
-const BRAND: Color32 = Color32::from_rgb(0x58, 0x65, 0xf2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
@@ -147,10 +146,6 @@ fn regular(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(crate::style::BOLD.into()))
-}
-
 fn heavy(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(crate::style::STRONG.into()))
 }
@@ -207,11 +202,11 @@ fn choice(ui: &mut Ui, t: &Theme, r: Rect, id: &str, icon: ImageSource<'static>,
 }
 
 /// Discord's filled button (brand or the quiet grey one).
-fn button(ui: &mut Ui, r: Rect, id: &str, label: &str, brand: bool, enabled: bool) -> bool {
+fn button(ui: &mut Ui, t: &Theme, r: Rect, id: &str, label: &str, brand: bool, enabled: bool) -> bool {
     let resp = ui.interact(r, egui::Id::new(("add_server_btn", id)), if enabled { Sense::click() } else { Sense::hover() });
     let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
     let (fill, stroke, text) = if brand {
-        let fill = if !enabled { BRAND.gamma_multiply(0.5) } else if resp.hovered() { Color32::from_rgb(0x47, 0x52, 0xc4) } else { BRAND };
+        let fill = if !enabled { t.accent.gamma_multiply(0.5) } else if resp.hovered() { t.accent_hover() } else { t.accent };
         (fill, crate::style::rgba(255, 255, 255, 20), Color32::WHITE)
     } else {
         (if resp.hovered() { mod_subtle(0.2) } else { mod_subtle(0.12) }, mod_subtle(0.16), Color32::from_rgb(220, 220, 223))
@@ -314,11 +309,18 @@ impl RustCord {
     }
 
     /// The answer to a create / join: open the server, or say why not.
-    pub fn add_server_done(&mut self, request: AddServerRequest, result: Result<Id, String>, captcha: Option<crate::captcha_view::Challenge>) {
+    pub fn add_server_done(&mut self, request: AddServerRequest, result: Result<Id, String>, captcha: Option<crate::captcha_view::Challenge>, code: Option<u64>) {
+        if let (AddServerRequest::Accept { key, .. }, None) = (&request, &captcha) {
+            // From an invite card or the invite window.
+            let key = key.clone();
+            self.invite_joined(&key, result, code);
+            return;
+        }
         match (result, captcha) {
             (Ok(guild), _) => {
                 log::info!("add server: {} {guild}", if matches!(request, AddServerRequest::Create(_)) { "created" } else { "joined" });
                 self.add_server = None;
+                self.gate.joined = Some(guild);
                 if self.store.guilds.contains_key(&guild) {
                     self.select_guild(Some(guild));
                 } else {
@@ -333,6 +335,7 @@ impl RustCord {
                     friend_stranger: false,
                     friend_name: None,
                     server: Some(request),
+                    profile_save: false,
                     challenge,
                     view: None,
                     rect: None,
@@ -365,10 +368,7 @@ impl RustCord {
         let t = self.theme.clone();
         let screen = ctx.screen_rect();
         // The dimmed app behind it; a click there closes the dialog.
-        egui::Area::new(egui::Id::new("add_server_dim")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-            ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(170));
-        });
+        crate::style::backdrop(ctx, "add_server_dim", Order::Foreground, 170);
         let h = st.height(screen.height());
         let modal = Rect::from_center_size(screen.center(), vec2(W, h));
         let mut act = None;
@@ -471,9 +471,9 @@ fn landing(ui: &mut Ui, t: &Theme, m: Rect) -> Option<Act> {
     });
     // The footer sits over the list's end.
     ui.painter().rect_filled(footer, egui::Rounding { nw: 0.0, ne: 0.0, sw: 11.0, se: 11.0 }, t.surface_high);
-    centered(ui, footer.top() + 17.0, cx, 410.0, "Have an invite already?", semibold(20.0), t.header_primary);
+    centered(ui, footer.top() + 17.0, cx, 410.0, "Have an invite already?", bold_font(20.0), t.header_primary);
     let b = Rect::from_min_size(pos2(m.left() + 25.0, footer.top() + 49.0), vec2(394.0, 40.0));
-    if button(ui, b, "join", "Join a Server", false, true) {
+    if button(ui, t, b, "join", "Join a Server", false, true) {
         act = Some(Act::Go(Step::Join));
     }
     act
@@ -523,7 +523,7 @@ fn customize(ui: &mut Ui, t: &Theme, m: Rect, st: &mut AddServer) -> Option<Act>
         }
         None => {
             egui::Image::new(tinted_svg("upload", UPLOAD, t.header_secondary)).paint_at(ui, up);
-            ui.painter().text(pos2(cx, up.top() + 44.0), Align2::CENTER_TOP, crate::i18n::tr("Upload"), semibold(12.0), t.header_secondary);
+            ui.painter().text(pos2(cx, up.top() + 44.0), Align2::CENTER_TOP, crate::i18n::tr("Upload"), bold_font(12.0), t.header_secondary);
         }
     }
     if resp.clicked() && !st.busy {
@@ -541,7 +541,7 @@ fn customize(ui: &mut Ui, t: &Theme, m: Rect, st: &mut AddServer) -> Option<Act>
     }
     let runs = [
         ("By creating a server, you agree to Discord's ", regular(12.0), t.text_muted, false),
-        ("Community Guidelines", semibold(12.0), t.text_link, true),
+        ("Community Guidelines", bold_font(12.0), t.text_link, true),
         (".", regular(12.0), t.text_muted, false),
     ];
     if rich_line(ui, "add_server_terms", y, Some(left), cx, &runs) == Some(1) {
@@ -553,7 +553,7 @@ fn customize(ui: &mut Ui, t: &Theme, m: Rect, st: &mut AddServer) -> Option<Act>
     }
     let ok = !st.name.trim().is_empty() && !st.busy;
     let b = Rect::from_min_size(pos2(m.right() - 25.0 - 100.0, m.bottom() - 57.0), vec2(100.0, 40.0));
-    if button(ui, b, "create", if st.busy { "…" } else { "Create" }, true, ok) || (enter && ok) {
+    if button(ui, t, b, "create", if st.busy { "…" } else { "Create" }, true, ok) || (enter && ok) {
         act = Some(Act::Create);
     }
     act
@@ -597,7 +597,7 @@ fn join(ui: &mut Ui, t: &Theme, m: Rect, st: &mut AddServer) -> Option<Act> {
     let resp = ui.interact(row, egui::Id::new("add_server_discovery"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.painter().rect_filled(row, 8.0, if resp.hovered() { t.bg_secondary } else { t.bg_tertiary });
     egui::Image::new(svg("discovery", DISCOVERY)).paint_at(ui, Rect::from_min_size(pos2(row.left() + 12.0, row.top() + 18.0), vec2(40.0, 40.0)));
-    ui.painter().text(pos2(row.left() + 64.0, row.top() + 12.0), Align2::LEFT_TOP, crate::i18n::tr("Don't have an invite?"), semibold(16.0), t.header_primary);
+    ui.painter().text(pos2(row.left() + 64.0, row.top() + 12.0), Align2::LEFT_TOP, crate::i18n::tr("Don't have an invite?"), bold_font(16.0), t.header_primary);
     let desc = ui.painter().layout(crate::i18n::tr("Check out Discoverable communities in Server Discovery.").into(), regular(12.0), t.text_normal, 282.0);
     ui.painter().galley(pos2(row.left() + 64.0, row.top() + 32.0), desc, t.text_normal);
     egui::Image::new(svg("arrow", ARROW)).paint_at(ui, Rect::from_min_size(pos2(row.right() - 48.0, row.top() + 28.0), vec2(20.0, 20.0)));
@@ -610,7 +610,7 @@ fn join(ui: &mut Ui, t: &Theme, m: Rect, st: &mut AddServer) -> Option<Act> {
     }
     let ok = !st.invite.trim().is_empty() && !st.busy;
     let b = Rect::from_min_size(pos2(m.right() - 25.0 - 110.0, m.bottom() - 57.0), vec2(110.0, 40.0));
-    if button(ui, b, "join", if st.busy { "…" } else { "Join Server" }, true, ok) || (enter && ok) {
+    if button(ui, t, b, "join", if st.busy { "…" } else { "Join Server" }, true, ok) || (enter && ok) {
         act = Some(Act::Join);
     }
     act

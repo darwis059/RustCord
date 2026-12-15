@@ -28,7 +28,7 @@ impl RustCord {
             changed = true;
         }
 
-        let desc = "Tells Discord which emoji you send and react with, so Frequently Used is the same in RustCord and in Discord's apps (RustCord always reads Discord's list; this also writes to it). Sent half a minute after your last emoji, the way Discord's app sends it.";
+        let desc = "Tells Discord which emoji you send and react with and which app commands you run, so Frequently Used is the same in RustCord and in Discord's apps (RustCord always reads Discord's lists; this also writes to them). Sent half a minute after your last use, the way Discord's app sends it.";
         if let Some(v) = super::settings::toggle_row(ui, t, "Sync Frequently Used emoji", desc, ex.emoji_sync) {
             self.prefs.experiments.emoji_sync = v;
             changed = true;
@@ -41,6 +41,12 @@ impl RustCord {
                 self.forget_camera_devices();
                 changed = true;
             }
+        }
+
+        let desc = "Shows the game you're playing as your activity, as Discord's desktop app does: the programs running on this computer are matched against Discord's list of detectable games and the games you add in Settings → Registered Games. Discord web can't see running programs, so only Discord's desktop app shows a detected game. Once a day RustCord downloads Discord's list from Discord's CDN, the same file Discord's apps use. Nothing runs and nothing is downloaded while this is off.";
+        if let Some(v) = super::settings::toggle_row(ui, t, "Detect Running Games", desc, ex.game_detection) {
+            self.prefs.experiments.game_detection = v;
+            changed = true;
         }
 
         let desc = "Records every request RustCord sends (to Discord's API, Spotify, and for pictures and media) and lists them live in a window you can keep open while you use RustCord, with how many went out in the last minute. Kept in memory only, never saved, and forgotten when switched off.";

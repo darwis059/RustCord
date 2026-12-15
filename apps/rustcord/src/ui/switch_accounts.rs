@@ -6,12 +6,10 @@ use super::guild_pages::{close_button, modal_frame};
 use super::paint_avatar;
 use crate::accounts::Account;
 use crate::app::RustCord;
-use crate::style::{icon, overlay, Theme};
+use crate::style::{bold_font, icon, overlay, Theme};
 use discord::model::Id;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Frame, Margin, Order, Pos2, Rect, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Frame, Margin, Order, Pos2, Rect, Sense, Stroke, Ui};
 
-/// Discord's --brand-500 (the active account's check).
-const BRAND: Color32 = Color32::from_rgb(88, 101, 242);
 /// --text-feedback-positive ("Active account").
 const POSITIVE_TEXT: Color32 = Color32::from_rgb(94, 180, 121);
 /// Width of the "Manage Accounts" window and of the flyout.
@@ -31,13 +29,9 @@ pub enum FlyoutPick {
     Manage,
 }
 
-fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(crate::style::BOLD.into()))
-}
-
 /// Discord's "active" check: a white tick in a brand circle, 18 px.
-fn paint_active_check(painter: &egui::Painter, center: Pos2) {
-    painter.circle_filled(center, 8.25, BRAND);
+fn paint_active_check(painter: &egui::Painter, t: &Theme, center: Pos2) {
+    painter.circle_filled(center, 8.25, t.accent);
     // The middle of the 24 px icon's tick (2 px thick), scaled to 18 px.
     let points = [vec2(-5.0, 1.0), vec2(-2.35, 3.65), vec2(5.0, -3.0)].map(|v| center + v * 0.75);
     painter.add(egui::Shape::line(points.to_vec(), Stroke::new(1.5_f32, Color32::WHITE)));
@@ -67,7 +61,7 @@ pub fn flyout_rows(ui: &mut Ui, t: &Theme, accounts: &[Account], active: Option<
         paint_avatar(ui, av, Some(user.avatar_or_default(64)), user.display_name());
         let name = ui.painter().text(pos2(av.right() + 8.0, r.center().y), Align2::LEFT_CENTER, &a.username, FontId::proportional(14.0), t.header_primary);
         if active == Some(a.id) {
-            paint_active_check(ui.painter(), pos2(name.right() + 8.0 + 9.0, r.center().y));
+            paint_active_check(ui.painter(), t, pos2(name.right() + 8.0 + 9.0, r.center().y));
         } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             pick = Some(FlyoutPick::Switch(a.id));
         }
@@ -115,7 +109,7 @@ impl RustCord {
             Frame::none().inner_margin(Margin { left: 24.0, right: 24.0, top: 16.0, bottom: 8.0 }).show(ui, |ui| {
                 ui.set_width(WINDOW_W - 48.0);
                 let (r, _) = ui.allocate_exact_size(vec2(WINDOW_W - 48.0, 52.0), Sense::hover());
-                ui.painter().text(pos2(r.left(), r.top() + 12.0), Align2::LEFT_CENTER, crate::i18n::tr("Manage Accounts"), semibold(20.0), t.header_primary);
+                ui.painter().text(pos2(r.left(), r.top() + 12.0), Align2::LEFT_CENTER, crate::i18n::tr("Manage Accounts"), bold_font(20.0), t.header_primary);
                 ui.painter().text(pos2(r.left(), r.top() + 42.0), Align2::LEFT_CENTER, crate::i18n::tr("Switch accounts, sign in, sign out, go wild."), FontId::proportional(16.0), t.header_secondary);
             });
             let right = ui.max_rect().right();
@@ -146,10 +140,10 @@ impl RustCord {
                         paint_avatar(ui, av, Some(user.avatar_or_default(80)), user.display_name());
                         let x = av.right() + 8.0;
                         if is_active {
-                            ui.painter().text(pos2(x, r.center().y - 9.0), Align2::LEFT_CENTER, &a.username, semibold(16.0), t.header_primary);
-                            ui.painter().text(pos2(x, r.center().y + 10.0), Align2::LEFT_CENTER, crate::i18n::tr("Active account"), semibold(14.0), POSITIVE_TEXT);
+                            ui.painter().text(pos2(x, r.center().y - 9.0), Align2::LEFT_CENTER, &a.username, bold_font(16.0), t.header_primary);
+                            ui.painter().text(pos2(x, r.center().y + 10.0), Align2::LEFT_CENTER, crate::i18n::tr("Active account"), bold_font(14.0), POSITIVE_TEXT);
                         } else {
-                            ui.painter().text(pos2(x, r.center().y), Align2::LEFT_CENTER, &a.username, semibold(16.0), t.header_primary);
+                            ui.painter().text(pos2(x, r.center().y), Align2::LEFT_CENTER, &a.username, bold_font(16.0), t.header_primary);
                         }
                         if more_resp.hovered() || menu.is_some_and(|(id, _)| id == a.id) {
                             ui.painter().rect_filled(more, 8.0, overlay(0.12));

@@ -26,12 +26,16 @@ jobs:
           persist-credentials: false
 
       - name: Install the system libraries
+        # libunwind-dev is asked for by name: GStreamer's headers need it, and apt replaces
+        # the runner's preinstalled libunwind-14-dev only when it is requested directly.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config cmake nasm clang libclang-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libasound2-dev libdbus-1-dev libxdo-dev
+            libasound2-dev libdbus-1-dev libxdo-dev \
+            libpulse-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libunwind-dev \
+            gstreamer1.0-plugins-base
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -43,6 +47,15 @@ jobs:
         env:
           RUSTCORD_REGISTRY_URL: ${{ secrets.RUSTCORD_REGISTRY_URL }}
         run: cargo build --locked --release -p rustcord
+
+      - name: Start-up libraries
+        # Go Live loads PulseAudio's client library only when a share's sound starts, so that
+        # RustCord starts without it: the binary must not ask for it at start-up.
+        run: |
+          if readelf -d target/release/rustcord | grep -i 'NEEDED.*libpulse'; then
+            echo "target/release/rustcord links libpulse; load it at run time instead" >&2
+            exit 1
+          fi
 
       - name: Package
         run: sh packaging/linux/package.sh
@@ -63,8 +76,18 @@ jobs:
             dist/*.tar.gz
             dist/*.tar.gz.sha256
 
+      - name: Video decoders for the tests
+        # MP4 demuxing (plugins-good) and H.264/AAC decoding (libav), so the
+        # Linux video tests decode the fixtures instead of skipping.
+        run: sudo apt-get install -y --no-install-recommends gstreamer1.0-plugins-good gstreamer1.0-libav
+
       - name: Test
+        # A test that hangs fails the run instead of holding the runner for hours.
+        timeout-minutes: 30
         run: cargo test --locked -p discord -p rencord -p voice -p rustcord
+
+      - name: Test the login page's script
+        run: node apps/rustcord/src/login-handoff.test.mjs
 
   release:
     # The only job that may write to the repository: it attaches what `build`
