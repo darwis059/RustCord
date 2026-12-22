@@ -147,7 +147,7 @@ fn file_types(raw: &Value) -> (Vec<String>, Option<String>) {
 }
 
 /// Discord's 24 px FileUpIcon and CircleCheckIcon, white for tinting.
-const FILE_UP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#fff" d="M13.82 21.7c.17.05.14.3-.04.3H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4h7.5c.28 0 .5.22.5.5V5a5 5 0 0 0 5 5h2.5c.28 0 .5.22.5.5v2.3a.4.4 0 0 1-.68.27l-.2-.2a3 3 0 0 0-4.24 0l-4 4a3 3 0 0 0 0 4.25c.3.3.6.46.94.58Z"/><path fill="#fff" d="M21.66 8c.03 0 .05-.03.04-.06a3 3 0 0 0-.58-.82l-4.24-4.24a3 3 0 0 0-.82-.58.04.04 0 0 0-.06.04V5a3 3 0 0 0 3 3h2.66ZM18.3 14.3a1 1 0 0 1 1.4 0l4 4a1 1 0 0 1-1.4 1.4L20 17.42V23a1 1 0 1 1-2 0v-5.59l-2.3 2.3a1 1 0 0 1-1.4-1.42l4-4Z"/></svg>"##;
+pub(super) const FILE_UP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#fff" d="M13.82 21.7c.17.05.14.3-.04.3H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4h7.5c.28 0 .5.22.5.5V5a5 5 0 0 0 5 5h2.5c.28 0 .5.22.5.5v2.3a.4.4 0 0 1-.68.27l-.2-.2a3 3 0 0 0-4.24 0l-4 4a3 3 0 0 0 0 4.25c.3.3.6.46.94.58Z"/><path fill="#fff" d="M21.66 8c.03 0 .05-.03.04-.06a3 3 0 0 0-.58-.82l-4.24-4.24a3 3 0 0 0-.82-.58.04.04 0 0 0-.06.04V5a3 3 0 0 0 3 3h2.66ZM18.3 14.3a1 1 0 0 1 1.4 0l4 4a1 1 0 0 1-1.4 1.4L20 17.42V23a1 1 0 1 1-2 0v-5.59l-2.3 2.3a1 1 0 0 1-1.4-1.42l4-4Z"/></svg>"##;
 const CIRCLE_CHECK_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#fff" d="M12 23a11 11 0 1 0 0-22 11 11 0 0 0 0 22Zm5.7-13.3a1 1 0 0 0-1.4-1.4L10 14.58l-2.3-2.3a1 1 0 0 0-1.4 1.42l3 3a1 1 0 0 0 1.4 0l7-7Z"/></svg>"##;
 
 /// A form an app opened (`INTERACTION_MODAL_CREATE`).
@@ -380,7 +380,7 @@ impl RustCord {
                     close |= xb.on_hover_cursor(CursorIcon::PointingHand).clicked();
                     ui.add_space(24.0);
 
-                    egui::ScrollArea::vertical().max_height((screen.height() - 280.0).max(160.0)).show(ui, |ui| {
+                    crate::ui::scroll::vertical().max_height((screen.height() - 280.0).max(160.0)).show(ui, |ui| {
                         ui.set_width(w);
                         warning(ui, &t, &modal.app_name);
                         let mut focus = std::mem::take(&mut modal.focus);
@@ -503,25 +503,10 @@ impl RustCord {
     }
 
     /// Discord's size cap for a form's files (web module 453771 `o2`, and
-    /// 20 MB at least): the larger of your Nitro's and the server's boost
-    /// limit.
+    /// 20 MB at least): the same limit as a message's files.
     fn form_file_cap(&self, channel: Id) -> String {
         const MB: u64 = 1024 * 1024;
-        let mine = match self.store.me.as_ref().and_then(|u| u.premium_type) {
-            Some(2) => 500 * MB,
-            Some(1 | 3) => 50 * MB,
-            _ => 10 * MB,
-        };
-        let features = self.store.channels.get(&channel).and_then(|c| c.guild_id).and_then(|g| self.store.guilds.get(&g)).and_then(|g| g.guild.features.as_ref());
-        let has = |f: &str| features.is_some_and(|l| l.iter().any(|x| x == f));
-        let server = if has("MAX_FILE_SIZE_100_MB") {
-            100 * MB
-        } else if has("MAX_FILE_SIZE_50_MB") {
-            50 * MB
-        } else {
-            10 * MB
-        };
-        let mb = mine.max(server).max(20 * MB).div_ceil(MB);
+        let mb = self.upload_limit(channel).max(20 * MB).div_ceil(MB);
         if mb < 1024 {
             format!("{mb} MB")
         } else {
@@ -685,7 +670,7 @@ fn field_ui(ui: &mut Ui, t: &Theme, index: usize, f: &mut Field, focus: &mut boo
                 ui.add_space(4.0);
                 Frame::none().fill(t.bg_floating).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(8.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().id_salt(("bot_modal_options", index)).max_height(200.0).show(ui, |ui| {
+                    crate::ui::scroll::vertical().id_salt(("bot_modal_options", index)).max_height(200.0).show(ui, |ui| {
                         for o in options.iter() {
                             let on = picked.contains(&o.value);
                             let (r, b) = ui.allocate_exact_size(vec2(ui.available_width(), if o.description.is_some() { 56.0 } else { 40.0 }), Sense::click());

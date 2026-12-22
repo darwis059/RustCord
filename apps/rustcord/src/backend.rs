@@ -27,6 +27,8 @@ pub mod react_from {
     pub const CONTEXT_MENU: &str = "Message Context Menu";
     /// Discord's default: the "+:name:" shortcut.
     pub const MESSAGE: &str = "Message";
+    /// A forum post's bar under its first message.
+    pub const FORUM_TOOLBAR: &str = "Forum Toolbar";
 }
 
 pub enum Command {
@@ -147,8 +149,16 @@ pub enum Command {
     /// Trending GIFs (None) or a GIF search.
     FetchGifs(Option<String>),
     FetchTheme(String),
+    /// The `@import`s of a local theme file (`quick`: of QuickCSS), for the
+    /// theme or QuickCSS loaded as `generation`.
+    FetchThemeImports { quick: bool, generation: u64, css: String },
+    /// The picture a theme lays behind everything, with the theme's blur
+    /// and tone (`backdrop`) baked in for a window of `view` points.
+    FetchWallpaper { url: String, backdrop: rencord::theme::Backdrop, view: [f32; 2] },
     /// A text attachment's first 50 KB, for its preview.
     FetchTextPreview(String),
+    /// A Spotify player page (`open.spotify.com/embed/…`), for a link's card.
+    FetchSpotifyPage(String),
     /// Quests + Orbs balance.
     FetchQuests,
     /// Accept a quest (with its sealed traffic metadata), then refresh.
@@ -169,9 +179,16 @@ pub enum Command {
     /// You're in a Stage's audience (suppressed): nothing is sent from the
     /// mic, whatever your own mute says. Not a voice state: Discord sets it.
     VoiceSuppress(bool),
+    /// A soundboard sound for your outgoing voice (the MicSoundboard plugin):
+    /// mono 48 kHz samples, volume applied.
+    VoiceMicSound(std::sync::Arc<[f32]>),
     /// Look at what your Spotify is playing and put it in (or take it out of) your
-    /// presence. `share`: "Share your detected activities" is on.
-    SpotifyPoll { share: bool, user: Id, fresh: bool },
+    /// presence (when the Spotify connection's "Display Spotify as your status" is on).
+    SpotifyPoll { user: Id, fresh: bool },
+    /// "Listening to SoundCloud" (`crate::soundcloud`): `share` is whether
+    /// to (online, sharing activity, the switch on). Sent when that changes
+    /// and after each new session; the system says when the song changes.
+    SoundCloud { share: bool },
     /// Turn the camera on (this device id; "" = the first camera) or off, in the running call.
     Camera(Option<String>),
     /// Send a raw gateway payload (e.g. op 31, the soundboard sounds request).
@@ -239,7 +256,8 @@ pub enum Command {
     /// Op 8 by name: members whose username / nickname starts with `query`.
     SearchMembers { guild: Id, query: String },
     /// Go Live, op 18: ask to stream in this call.
-    StreamCreate { guild: Option<Id>, channel: Id },
+    /// `region`: the channel's Region Override, or the DM call's region.
+    StreamCreate { guild: Option<Id>, channel: Id, region: Option<String> },
     /// Op 20: ask to watch this stream.
     StreamWatch(String),
     /// Op 19: stop streaming / watching this stream.
@@ -310,9 +328,18 @@ pub enum Event {
     /// A controller action Spotify refused.
     SpotifyFailed(String),
     Error(String),
-    Theme { source: String, result: Result<String, String> },
+    /// A theme from a link, and the first of its `@import`s that couldn't
+    /// be loaded (its link and why), if any.
+    Theme { source: String, result: Result<String, String>, failed: Option<(String, String)> },
+    /// What [`Command::FetchThemeImports`] brought in (empty: nothing), and
+    /// the first import that couldn't be loaded.
+    ThemeImports { quick: bool, generation: u64, css: String, failed: Option<(String, String)> },
+    /// The wallpaper with `backdrop` baked in, and its average colour.
+    Wallpaper { url: String, backdrop: rencord::theme::Backdrop, result: Result<(egui::ColorImage, [u8; 3]), String> },
     /// A text attachment's start, and how many bytes of it weren't fetched.
     TextPreview { url: String, result: Result<(String, u64), String> },
+    /// A Spotify player page's facts, by player address.
+    SpotifyPage { src: String, result: Result<crate::ui::spotify_card::Details, String> },
     Profile { user: Id, guild: Option<Id>, result: Result<UserProfile, String> },
     /// A DM channel object to switch to.
     DmOpened(serde_json::Value),
@@ -448,7 +475,7 @@ impl Emitter {
         // Replies to things you did still show immediately.
         let delay = match &e {
             Event::Gateway(GatewayEvent::Dispatch { name, .. }) => match name.as_str() {
-                "READY" | "READY_SUPPLEMENTAL" | "RESUMED" | "VOICE_CHANNEL_EFFECT_SEND" => Some(0),
+                "READY" | "READY_SUPPLEMENTAL" | "RESUMED" | "VOICE_CHANNEL_EFFECT_SEND" | "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" => Some(0),
                 "MESSAGE_CREATE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" | "MESSAGE_ACK"
                 | "TYPING_START" | "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE" | "CHANNEL_RECIPIENT_ADD" | "CHANNEL_RECIPIENT_REMOVE" | "THREAD_CREATE" | "THREAD_UPDATE" | "THREAD_DELETE" | "CHANNEL_PINS_UPDATE"
                 | "GUILD_CREATE" | "GUILD_DELETE" | "GUILD_MEMBERS_CHUNK" | "GUILD_MEMBER_LIST_UPDATE"
@@ -499,7 +526,12 @@ impl Backend {
                     .enable_all()
                     .build()
                     .expect("tokio runtime");
+                // Desktop notifications ride on this runtime (src/tray.rs).
+                #[cfg(target_os = "linux")]
+                crate::tray::set_notify_runtime(rt.handle().clone());
                 rt.block_on(async move {
+                    #[cfg(target_os = "linux")]
+                    tokio::spawn(crate::tray::watch_appearance(emitter.clone()));
                     if demo {
                         crate::demo::run(cmd_rx, emitter).await
                     } else {
@@ -524,6 +556,23 @@ impl Backend {
     pub fn commands(&self) -> UnboundedSender<Command> {
         self.tx.clone()
     }
+}
+
+/// One session's bulk acks (Mark as Read, Read All), sent one at a time.
+#[derive(Default)]
+struct AckQueue {
+    /// When Discord answered the last one.
+    last: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The session is over: the lists still waiting aren't sent.
+    ended: std::sync::atomic::AtomicBool,
+}
+
+/// A new session starts with its own ack queue and no ack token: the last
+/// session's waiting acks are dropped, and its token isn't this one's.
+fn new_ack_session(queue: &mut std::sync::Arc<AckQueue>, token: &mut std::sync::Arc<tokio::sync::Mutex<Option<String>>>) {
+    queue.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+    *queue = Default::default();
+    *token = Default::default();
 }
 
 /// One friend-list change waiting its turn in [`relationship_queue`].
@@ -838,8 +887,32 @@ async fn end_session(http: Http, done: Option<std::sync::mpsc::Sender<()>>) {
     }
 }
 
+// Keep the first click responsive, then send only the latest state in each
+// interval. The timer holds no channel or flags that could go stale.
+#[derive(Default)]
+struct VoiceToggles {
+    next: Option<tokio::time::Instant>,
+    pending: bool,
+}
+
+impl VoiceToggles {
+    fn send_now(&mut self, now: tokio::time::Instant) -> bool {
+        self.pending = self.next.is_some_and(|at| now < at);
+        if !self.pending {
+            self.next = Some(now + std::time::Duration::from_millis(750));
+        }
+        !self.pending
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.next.filter(|_| self.pending)
+    }
+}
+
 async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
     load_client_identity();
+    #[cfg(windows)]
+    tokio::task::spawn_blocking(crate::login_view::remove_old_data);
     // Dev aids: RUSTCORD_CAPABILITIES=<number|none> picks what IDENTIFY sends;
     // RUSTCORD_DUMP_SHAPES=<folder> records the shape of gateway events there.
     if let Ok(c) = crate::diagnostics::dev_var("RUSTCORD_CAPABILITIES") {
@@ -859,24 +932,33 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
     let mut suppressed = false;
     // Your camera is on in the call (voice states say so: `self_video`).
     let mut video_on = false;
+    // The voice regions closest to this PC, measured as Discord's desktop app measures
+    // them (see `rtc_regions`).
+    let regions = crate::rtc_regions::Regions::default();
     let voice_state = |guild: Option<Id>, channel: Option<Id>, mute: bool, deaf: bool, video: bool| {
-        serde_json::json!({
-            "op": 4,
-            "d": {
-                "guild_id": guild.map(|g| g.to_string()),
-                "channel_id": channel.map(|c| c.to_string()),
-                "self_mute": mute,
-                "self_deaf": deaf,
-                "self_video": video,
-            }
-        })
+        let mut d = serde_json::json!({
+            "guild_id": guild.map(|g| g.to_string()),
+            "channel_id": channel.map(|c| c.to_string()),
+            "self_mute": mute,
+            "self_deaf": deaf,
+            "self_video": video,
+        });
+        // As the desktop app: in every join or update while in a channel, once measured,
+        // so Discord starts the call in the region that answers fastest, not the one its
+        // IP guess picks (#36). A leave carries none.
+        if let Some(preferred) = regions.preferred().filter(|_| channel.is_some()) {
+            d["preferred_region"] = serde_json::json!(preferred.first());
+            d["preferred_regions"] = serde_json::json!(preferred);
+        }
+        serde_json::json!({ "op": 4, "d": d })
     };
     // Per-person volumes (and local mutes as 0), applied to every call.
     let mut user_volumes: std::collections::HashMap<u64, f32> = std::collections::HashMap::new();
     // The voice channel's bitrate, applied to every call (64 kbit/s until the app says).
     let mut voice_bitrate: Option<u32> = None;
     // Discord hands back a token with each ack; the next ack sends it.
-    let ack_token: std::sync::Arc<tokio::sync::Mutex<Option<String>>> = Default::default();
+    let mut ack_token: std::sync::Arc<tokio::sync::Mutex<Option<String>>> = Default::default();
+    let mut ack_queue: std::sync::Arc<AckQueue> = Default::default();
     // Your presence, and the check of whether you're away (see `presence`).
     let presence: crate::presence::Shared = Default::default();
     tokio::spawn(crate::presence::watch(presence.clone()));
@@ -890,6 +972,9 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
     let spotify_now: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>> = Default::default();
     let spotify_token: std::sync::Arc<std::sync::Mutex<Option<(Option<String>, std::time::Instant)>>> = Default::default();
     let spotify_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // "Listening to SoundCloud": a task of its own, told whether to share.
+    let (soundcloud, soundcloud_rx) = unbounded_channel();
+    tokio::spawn(crate::soundcloud::run(soundcloud_rx, presence.clone()));
     // Bumped by every login: a look started under the last account doesn't
     // put its token or its track into the next one's.
     let spotify_login = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -921,19 +1006,38 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
         tx
     };
 
-    while let Some(cmd) = rx.recv().await {
+    let mut toggles = VoiceToggles::default();
+    loop {
+        let cmd = if let Some(at) = toggles.deadline() {
+            match tokio::time::timeout_at(at, rx.recv()).await {
+                Ok(cmd) => cmd,
+                Err(_) => {
+                    toggles.send_now(tokio::time::Instant::now());
+                    if let (Some((guild, channel, mute, deaf)), Some(g)) = (voice_where, &gateway) {
+                        let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, video_on)));
+                    }
+                    continue;
+                }
+            }
+        } else {
+            rx.recv().await
+        };
+        let Some(cmd) = cmd else { break };
         // (This thread's share of the allocator, now and then.)
         crate::diagnostics::release_this_threads_memory();
         match cmd {
             Command::Login { session, account, token } => {
+                toggles = VoiceToggles::default();
                 if let Some(g) = gateway.take() {
                     let _ = g.send(GatewayCommand::Shutdown);
                 }
+                regions.stop();
                 if let Some(h) = registry.take() {
                     h.abort();
                 }
                 em = base.for_session(session);
                 http = Http::new(Some(token.clone()));
+                new_ack_session(&mut ack_queue, &mut ack_token);
                 // The last account's Spotify token and track aren't this one's,
                 // nor are the games' activities still being looked up for it.
                 spotify_login.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -955,10 +1059,12 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     crate::cache::show_ready(account, move |snapshot| em.emit(Event::CachedReady(snapshot)));
                 }
                 // Dev aid: RUSTCORD_DUMP_API="/a|/b" saves those GET responses
-                // as JSON next to the log (for studying Discord's API shapes).
+                // as JSON next to the log (for studying Discord's API shapes),
+                // once READY has had time to arrive: web asks nothing before it.
                 if let Ok(paths) = crate::diagnostics::dev_var("RUSTCORD_DUMP_API") {
                     let http = http.clone();
                     tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                         let dir = crate::paths::config_dir().map(|d| d.join("api-dump"));
                         let Some(dir) = dir else { return };
                         let _ = std::fs::create_dir_all(&dir);
@@ -982,7 +1088,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     let em = em.clone();
                     presence.lock().map(|mut p| p.start(gtx.clone(), move || em.emit(Event::CustomStatusExpired))).unwrap_or_default()
                 };
-                let (em2, http2, presence2) = (em.clone(), http.clone(), presence.clone());
+                let (em2, http2, presence2, regions2) = (em.clone(), http.clone(), presence.clone(), regions.clone());
                 tokio::spawn(async move {
                     log::info!("gateway: connecting");
                     let emit = move |e: GatewayEvent| {
@@ -998,6 +1104,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         if let GatewayEvent::Dispatch { name, data } = &e {
                             if name == "READY" {
                                 settings_from_ready(data, &presence2, &http2, &em2);
+                                regions2.on_connection_open(http2.plain_client().clone());
                             }
                         }
                         em2.emit(Event::Gateway(e));
@@ -1062,27 +1169,26 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             Command::EditChannel { channel, patch } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    match http.edit_channel(channel, patch).await {
-                        Ok(()) => em.emit(Event::Info("Channel saved.".into())),
-                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't save the channel: {e}", &[("e", &format!("{e:#}"))]))),
+                    // Only a failure is told: the channel list shows the
+                    // change, as on Discord (the same for the two below).
+                    if let Err(e) = http.edit_channel(channel, patch).await {
+                        em.emit(Event::Error(crate::i18n::trf("Couldn't save the channel: {e}", &[("e", &format!("{e:#}"))])));
                     }
                 });
             }
             Command::DeleteChannel(channel) => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    match http.delete_channel(channel).await {
-                        Ok(()) => em.emit(Event::Info("Channel deleted.".into())),
-                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't delete the channel: {e}", &[("e", &format!("{e:#}"))]))),
+                    if let Err(e) = http.delete_channel(channel).await {
+                        em.emit(Event::Error(crate::i18n::trf("Couldn't delete the channel: {e}", &[("e", &format!("{e:#}"))])));
                     }
                 });
             }
             Command::CreateChannel { guild, body } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    match http.create_channel(guild, body).await {
-                        Ok(_) => em.emit(Event::Info("Created.".into())),
-                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't create it: {e}", &[("e", &format!("{e:#}"))]))),
+                    if let Err(e) = http.create_channel(guild, body).await {
+                        em.emit(Event::Error(crate::i18n::trf("Couldn't create it: {e}", &[("e", &format!("{e:#}"))])));
                     }
                 });
             }
@@ -1221,7 +1327,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     match crate::captcha_view::Challenge::from_error(&error) {
                         Some(challenge) if captcha.is_none() => em.emit(Event::FriendRequestCaptcha { name, challenge }),
                         Some(_) => em.emit(Event::FriendRequest(Err(crate::i18n::tr("Discord didn't accept the captcha. Try again.").into()))),
-                        None => em.emit(Event::FriendRequest(Err(error))),
+                        None => em.emit(Event::FriendRequest(Err(friend_request_error(e.downcast_ref(), &error, &name)))),
                     }
                 });
             }
@@ -1237,7 +1343,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 tokio::spawn(async move {
                     match http.enroll_quest(quest, sealed.as_deref()).await {
                         Ok(()) => {
-                            em.emit(Event::Info("Quest accepted.".into()));
+                            // (The quest's card shows it's accepted.)
                             let (quests, orbs) = tokio::join!(http.quests(), http.orb_balance());
                             em.emit(Event::Quests(quests.map(|q| (q, orbs.ok())).map_err(|e| format!("{e:#}"))));
                         }
@@ -1252,6 +1358,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 });
             }
             Command::VoiceState { guild, channel, mute, deaf } => {
+                toggles = VoiceToggles::default();
                 voice_where = channel.map(|c| (guild, c, mute, deaf));
                 // (Joining, leaving and rejoining all start without the camera: the
                 // call that was sending it is over.)
@@ -1425,6 +1532,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 }
             }
             Command::VoiceDisconnect => {
+                toggles = VoiceToggles::default();
                 if let Some(c) = call.take() {
                     c.disconnect();
                 }
@@ -1432,7 +1540,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Camera(Ok(None)));
                 }
             }
-            Command::SpotifyPoll { share, user, fresh } => {
+            Command::SoundCloud { share } => {
+                let _ = soundcloud.send(crate::soundcloud::Msg::Share { on: share, http: http.clone() });
+            }
+            Command::SpotifyPoll { user, fresh } => {
                 use std::sync::atomic::Ordering::SeqCst;
                 // (A new gateway session knows nothing of what was sent before.)
                 if fresh {
@@ -1449,9 +1560,6 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 let same_login = move || login.load(SeqCst) == started;
                 tokio::spawn(async move {
                     let now = async {
-                        if !share {
-                            return None;
-                        }
                         // The token lasts an hour; "no Spotify here" is asked again every ten minutes.
                         let cached = cache.lock().ok().and_then(|c| c.clone()).filter(|(token, at)| at.elapsed().as_secs() < if token.is_some() { 45 * 60 } else { 10 * 60 });
                         let token = match cached {
@@ -1588,6 +1696,11 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     c.set_self_mute(voice_where.is_some_and(|w| w.2) || on);
                 }
             }
+            Command::VoiceMicSound(sound) => {
+                if !call.as_ref().is_some_and(|c| c.play_mic_sound(sound)) {
+                    log::info!("voice: a soundboard sound for the mic was dropped (no call audio, or too many waiting)");
+                }
+            }
             Command::VoiceSelfState { mute, deaf } => {
                 // The device gates first (what you hear and send changes at once), then one
                 // voice state update tells Discord and everyone else.
@@ -1597,7 +1710,9 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 }
                 if let (Some((guild, channel, _, _)), Some(g)) = (voice_where, &gateway) {
                     voice_where = Some((guild, channel, mute, deaf));
-                    let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, video_on)));
+                    if toggles.send_now(tokio::time::Instant::now()) {
+                        let _ = g.send(GatewayCommand::Send(voice_state(guild, Some(channel), mute, deaf, video_on)));
+                    }
                 } else {
                     log::warn!("voice: mute/deafen changed but no voice channel is known to the backend");
                 }
@@ -1676,12 +1791,26 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 });
             }
             Command::AckBulk(lists) => {
-                let (http, em) = (http.clone(), em.clone());
+                let (http, em, queue) = (http.clone(), em.clone(), ack_queue.clone());
                 tokio::spawn(async move {
                     // (All at once, Discord answered "too many requests" to the later ones.)
+                    // Back to back as well: this route has a limit its headers don't show
+                    // (429s 1.2 s apart, each asking to wait ~0.7 s). So every bulk ack,
+                    // from this Mark as Read or another one clicked meanwhile, takes its
+                    // turn and goes a second after the last one was answered, as on
+                    // Discord web.
                     for read_states in lists {
+                        let mut last = queue.last.lock().await;
+                        if let Some(at) = *last {
+                            tokio::time::sleep_until(at + std::time::Duration::from_secs(1)).await;
+                        }
+                        if queue.ended.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let body = serde_json::json!({ "read_states": read_states });
                         let result = http.request(reqwest::Method::POST, "/read-states/ack-bulk", Some(body)).await.map_err(|e| format!("{e:#}"));
+                        *last = Some(tokio::time::Instant::now());
+                        drop(last);
                         let failed = result.is_err();
                         em.emit(Event::Api { tag: "gm:ack".into(), result });
                         if failed {
@@ -1768,12 +1897,15 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::GuildProfile { guild, result });
                 });
             }
-            Command::StreamCreate { guild, channel } => {
+            Command::StreamCreate { guild, channel, region } => {
                 if let Some(g) = &gateway {
                     let kind = if guild.is_some() { "guild" } else { "call" };
+                    // As web's STREAM_START: the channel's Region Override (or the DM call's
+                    // region), else the measured closest region.
+                    let region = region.or_else(|| regions.preferred().and_then(|p| p.into_iter().next()));
                     let _ = g.send(GatewayCommand::Send(serde_json::json!({
                         "op": 18,
-                        "d": { "type": kind, "guild_id": guild.map(|g| g.to_string()), "channel_id": channel.to_string(), "preferred_region": null }
+                        "d": { "type": kind, "guild_id": guild.map(|g| g.to_string()), "channel_id": channel.to_string(), "preferred_region": region }
                     })));
                 }
             }
@@ -1880,25 +2012,31 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
             }
             Command::PageRequest { request, wanted, reply } => page_request(request, wanted, reply),
             Command::Logout { done } => {
+                toggles = VoiceToggles::default();
                 if let Some(g) = gateway.take() {
                     let _ = g.send(GatewayCommand::Shutdown);
                 }
+                regions.stop();
                 if let Ok(mut p) = presence.lock() {
                     p.stop();
                 }
                 tokio::spawn(end_session(std::mem::replace(&mut http, Http::new(None)), done));
+                new_ack_session(&mut ack_queue, &mut ack_token);
                 if let Some(h) = registry.take() {
                     h.abort();
                 }
             }
             Command::SessionOver => {
+                toggles = VoiceToggles::default();
                 if let Some(g) = gateway.take() {
                     let _ = g.send(GatewayCommand::Shutdown);
                 }
+                regions.stop();
                 if let Ok(mut p) = presence.lock() {
                     p.stop();
                 }
                 http = Http::new(None);
+                new_ack_session(&mut ack_queue, &mut ack_token);
                 if let Some(h) = registry.take() {
                     h.abort();
                 }
@@ -1999,6 +2137,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 });
             }
             Command::FetchTheme(url) => spawn_theme_fetch(http.plain_client().clone(), url, em.clone()),
+            Command::FetchThemeImports { quick, generation, css } => spawn_theme_imports(http.plain_client().clone(), quick, generation, css, em.clone()),
+            Command::FetchWallpaper { url, backdrop, view } => spawn_wallpaper_fetch(http.plain_client().clone(), url, backdrop, view, em.clone()),
             Command::FetchTextPreview(url) => {
                 let (client, em) = (http.plain_client().clone(), em.clone());
                 tokio::spawn(async move {
@@ -2006,6 +2146,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::TextPreview { url, result });
                 });
             }
+            Command::FetchSpotifyPage(src) => spawn_spotify_page(http.plain_client().clone(), src, em.clone()),
             Command::DetectedGame(game) => {
                 if let Ok(mut p) = presence.lock() {
                     p.set_detected(game);
@@ -2057,10 +2198,41 @@ async fn fetch_detectables(client: &reqwest::Client, etag: Option<String>) -> Re
     tokio::task::spawn_blocking(move || crate::games::save_list(Some((&body, new_etag.as_deref())))).await.map_err(|e| e.to_string())?
 }
 
+/// Why Discord refused a friend request, in its Add Friend form's words
+/// (web modules 237309, 125233 and the error codes it knows). `api` is
+/// Discord's answer, if it gave one; `error` the whole story, for the log.
+fn friend_request_error(api: Option<&discord::http::ApiError>, error: &str, name: &str) -> String {
+    use crate::i18n::{tr, trf};
+    log::warn!("friend request to {name} refused: {error}");
+    let Some(api) = api else {
+        return tr("A network error has occurred.").into();
+    };
+    if api.status >= 500 {
+        return tr("An internal server error has occurred, please try again.").into();
+    }
+    // A refused note: the form's errors name its field.
+    if api.message.contains("note") {
+        return tr("Notes can only contain plain text and must be under 120 characters.").into();
+    }
+    let text = match api.code {
+        Some(80000) => return trf("{name} is not accepting friend requests. They'll have to add you to become friends.", &[("name", &name)]),
+        Some(30002) => "You've maxed out your friend list. Welcome to the elite 1,000 friends club!",
+        Some(80007) => "You're already friends with that user!",
+        Some(40068 | 340007) => "Your account has limited access",
+        Some(30059) => "You've maxed out your block list.",
+        Some(30078) => "You've maxed out your pending outgoing friend requests.",
+        _ => "Hm, that didn't work. Double-check that the username is correct.",
+    };
+    tr(text).into()
+}
+
 pub fn spawn_theme_fetch(client: reqwest::Client, url: String, em: Emitter) {
     tokio::spawn(async move {
-        let result = fetch_theme(&client, &url).await;
-        em.emit(Event::Theme { source: url, result });
+        let (result, failed) = match fetch_theme(&client, &url).await {
+            Ok((css, failed)) => (Ok(css), failed),
+            Err(e) => (Err(e), None),
+        };
+        em.emit(Event::Theme { source: url, result, failed });
     });
 }
 
@@ -2113,41 +2285,202 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, Strin
     if !url.starts_with("https://") {
         return Err("only https:// links are loaded".into());
     }
-    let resp = client.get(url).send().await.map_err(|e| e.without_url().to_string())?;
-    let mut resp = resp.error_for_status().map_err(|e| e.without_url().to_string())?;
+    let mut resp = client.get(url).send().await.map_err(|e| e.without_url().to_string())?;
+    let status = resp.status();
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+    // (An error's page isn't read: its status says enough.)
+    while status.is_success() {
+        let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? else { break };
         body.extend_from_slice(&chunk);
         if body.len() > THEME_MAX_BYTES {
             return Err(format!("the file is over {} MB, too big for a theme", THEME_MAX_BYTES / (1024 * 1024)));
         }
     }
+    if let Some(why) = not_a_theme(status, &body) {
+        return Err(why);
+    }
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Fetch a theme and (up to a few levels of) its `@import`s. Imports come
-/// first so the theme's own variables override them.
-async fn fetch_theme(client: &reqwest::Client, url: &str) -> Result<String, String> {
+/// Why a fetched file is no theme: the link answered with an error (GitHub
+/// answers a mistyped one with 404 and a page of its own), or with a web
+/// page instead of CSS (a repository's page rather than the file).
+fn not_a_theme(status: reqwest::StatusCode, body: &[u8]) -> Option<String> {
+    if !status.is_success() {
+        return Some(crate::i18n::trf("the link answered {status}", &[("status", &status)]));
+    }
+    let text = body.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(body).trim_ascii_start();
+    // (CSS never starts with a tag; `<!--` is CSS's own old comment marker.)
+    (text.starts_with(b"<") && !text.starts_with(b"<!--")).then(|| "that link opens a web page, not a .css file (use the theme's download or \"raw\" link)".into())
+}
+
+/// Fetch a theme and (up to a few levels of) its `@import`s, and the first
+/// import that couldn't be loaded. Imports come first so the theme's own
+/// variables override them.
+async fn fetch_theme(client: &reqwest::Client, url: &str) -> Result<(String, Option<(String, String)>), String> {
     let root = fetch_text(client, &normalize_theme_url(url)).await?;
-    let mut queue: VecDeque<(String, u8)> = rencord::theme::extract_imports(&root)
-        .into_iter()
-        .map(|u| (u, 1))
-        .collect();
+    let (imported, failed) = fetch_imports(client, &root).await;
+    Ok((if imported.is_empty() { root } else { format!("{imported}\n{root}") }, failed))
+}
+
+/// The CSS that `css`'s `@import`s (https:// only) bring in, up to a few
+/// levels and a dozen files, joined in the order they apply, and the first
+/// one that couldn't be loaded (its link and why). Google Fonts are skipped
+/// (RustCord uses the fonts installed on the PC).
+async fn fetch_imports(client: &reqwest::Client, css: &str) -> (String, Option<(String, String)>) {
+    let mut queue: VecDeque<(String, u8)> = rencord::theme::extract_imports(css).into_iter().map(|u| (u, 1)).collect();
     let mut imported = Vec::new();
+    let mut failed = None;
     while let Some((u, depth)) = queue.pop_front() {
         if imported.len() >= 12 || u.contains("fonts.googleapis.com") {
             continue;
         }
-        if let Ok(css) = fetch_text(client, &u).await {
-            if depth < 3 {
-                queue.extend(rencord::theme::extract_imports(&css).into_iter().map(|x| (x, depth + 1)));
+        match fetch_text(client, &normalize_theme_url(&u)).await {
+            Ok(css) => {
+                if depth < 3 {
+                    queue.extend(rencord::theme::extract_imports(&css).into_iter().map(|x| (x, depth + 1)));
+                }
+                imported.push(css);
             }
-            imported.push(css);
+            Err(e) => {
+                log::info!("theme: an import wasn't loaded: {e}");
+                if failed.is_none() {
+                    failed = Some((u, e));
+                }
+            }
         }
     }
     imported.reverse();
-    imported.push(root);
-    Ok(imported.join("\n"))
+    (imported.join("\n"), failed)
+}
+
+pub fn spawn_theme_imports(client: reqwest::Client, quick: bool, generation: u64, css: String, em: Emitter) {
+    tokio::spawn(async move {
+        let (css, failed) = fetch_imports(&client, &css).await;
+        em.emit(Event::ThemeImports { quick, generation, css, failed });
+    });
+}
+
+/// A wallpaper file over this size isn't fetched (a 4K JPEG is a few MB).
+const WALLPAPER_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// The largest a wallpaper is kept, in pixels: bigger ones are scaled down
+/// to fit (a screen shows no more, and each pixel is 4 bytes on the GPU).
+const WALLPAPER_MAX_SIZE: (u32, u32) = (2560, 1600);
+
+/// The theme's wallpaper (see `rencord::theme::Translation::wallpaper`),
+/// decoded off the UI thread and fitted into [`WALLPAPER_MAX_SIZE`]. The
+/// file is kept in the cache folder, so a restart shows it without asking
+/// the theme's site again; only the newest one is kept.
+/// A Spotify player page is at most this big (a playlist's is ~90 KB).
+const SPOTIFY_PAGE_MAX: usize = 1024 * 1024;
+
+/// Fetch a Spotify player page and read its facts (`ui::spotify_card`).
+pub fn spawn_spotify_page(client: reqwest::Client, src: String, em: Emitter) {
+    tokio::spawn(async move {
+        let result = fetch_spotify_page(&client, &src).await;
+        em.emit(Event::SpotifyPage { src, result });
+    });
+}
+
+async fn fetch_spotify_page(client: &reqwest::Client, src: &str) -> Result<crate::ui::spotify_card::Details, String> {
+    // (Only Spotify's player pages: `embed_view::spotify_embed` makes these.)
+    if !src.starts_with("https://open.spotify.com/embed/") {
+        return Err("not a Spotify player".into());
+    }
+    let sent = std::time::Instant::now();
+    let mut resp = client.get(src).header(reqwest::header::ACCEPT, "text/html").send().await.map_err(|e| e.without_url().to_string())?;
+    let status = resp.status();
+    let mut body = Vec::new();
+    while status.is_success() {
+        let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? else { break };
+        body.extend_from_slice(&chunk);
+        if body.len() > SPOTIFY_PAGE_MAX {
+            return Err("the page is too big".into());
+        }
+    }
+    discord::reqlog::record_media("GET", src, sent, Some(status.as_u16()), body.len() as u64, None);
+    if !status.is_success() {
+        return Err(format!("the page answered {status}"));
+    }
+    crate::ui::spotify_card::parse(&String::from_utf8_lossy(&body))
+}
+
+pub fn spawn_wallpaper_fetch(client: reqwest::Client, url: String, backdrop: rencord::theme::Backdrop, view: [f32; 2], em: Emitter) {
+    tokio::spawn(async move {
+        let result = fetch_wallpaper(&client, &url, backdrop, view).await;
+        em.emit(Event::Wallpaper { url, backdrop, result });
+    });
+}
+
+async fn fetch_wallpaper(client: &reqwest::Client, url: &str, backdrop: rencord::theme::Backdrop, view: [f32; 2]) -> Result<(egui::ColorImage, [u8; 3]), String> {
+    if !url.starts_with("https://") {
+        return Err("only https:// pictures are loaded".into());
+    }
+    let dir = crate::paths::cache_dir().map(|d| d.join("theme-wallpaper"));
+    let file = dir.as_ref().map(|d| d.join(format!("{:016x}", wallpaper_key(url))));
+    let cached = match &file {
+        Some(f) => tokio::fs::read(f).await.ok(),
+        None => None,
+    };
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            let sent = std::time::Instant::now();
+            // What Discord web's picture request sends: some hosts
+            // (4kwallpapers.com) refuse one without a browser's user agent and
+            // a Referer.
+            let resp = client
+                .get(url)
+                .header(reqwest::header::USER_AGENT, discord::fingerprint::user_agent())
+                .header(reqwest::header::REFERER, "https://discord.com/")
+                .header(reqwest::header::ACCEPT, "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            let mut resp = resp.error_for_status().map_err(|e| e.without_url().to_string())?;
+            let status = resp.status().as_u16();
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+                if body.len() + chunk.len() > WALLPAPER_MAX_BYTES {
+                    discord::reqlog::record_media("GET", url, sent, Some(status), body.len() as u64, Some("too big; not read".into()));
+                    return Err(format!("the picture is over {} MB", WALLPAPER_MAX_BYTES / (1024 * 1024)));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            discord::reqlog::record_media("GET", url, sent, Some(status), body.len() as u64, None);
+            if let (Some(dir), Some(file)) = (&dir, &file) {
+                // (Only the newest wallpaper is kept.)
+                if let Ok(mut old) = tokio::fs::read_dir(dir).await {
+                    while let Ok(Some(entry)) = old.next_entry().await {
+                        let _ = tokio::fs::remove_file(entry.path()).await;
+                    }
+                }
+                if tokio::fs::create_dir_all(dir).await.is_ok() {
+                    let _ = tokio::fs::write(file, &body).await;
+                }
+            }
+            body
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        crate::net_images::survive_panic("wallpaper", || {
+            let picture = crate::net_images::decode_limited(&bytes).map_err(|e| format!("not a picture RustCord can show ({e})"))?;
+            let (w, h) = WALLPAPER_MAX_SIZE;
+            let picture = if picture.width() > w || picture.height() > h { picture.resize(w, h, image::imageops::FilterType::Triangle) } else { picture };
+            // (The theme's blur, once here rather than on every frame.)
+            let rgba = crate::wallpaper_filter::apply(picture.into_rgba8(), backdrop, view);
+            let average = crate::wallpaper_filter::average(&rgba);
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            Ok((crate::net_images::rgba_into_image(size, rgba.into_raw()), average))
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The cache file's name for a wallpaper link (FNV-1a).
+fn wallpaper_key(url: &str) -> u64 {
+    url.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// An account change; see [`Command::Account`].
@@ -2172,4 +2505,59 @@ async fn account_request(http: &Http, method: reqwest::Method, path: &str, body:
         return Ok(json!({ "__mfa": v["mfa"] }));
     }
     Err(Http::error_message(&v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{new_ack_session, not_a_theme, AckQueue};
+    use reqwest::StatusCode;
+
+    #[test]
+    fn voice_toggle_burst() {
+        let mut toggles = super::VoiceToggles::default();
+        let start = tokio::time::Instant::now();
+        assert!(toggles.send_now(start));
+        assert_eq!(toggles.deadline(), None);
+        for _ in 0..101 {
+            assert!(!toggles.send_now(start));
+        }
+        let at = toggles.deadline().unwrap();
+        assert!(toggles.send_now(at));
+        assert_eq!(toggles.deadline(), None);
+    }
+
+    /// The start of what GitHub Pages answers for a mistyped link.
+    const GITHUB_404: &[u8] = b"\n\n\n\n\n<!DOCTYPE html>\n<html>\n  <head>\n    <meta http-equiv=\"Content-type\" content=\"text/html; charset=utf-8\">\n    <title>Page not found &middot; GitHub Pages</title>";
+
+    #[test]
+    fn a_new_session_drops_the_last_ones_acks_and_token() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut queue: std::sync::Arc<AckQueue> = Default::default();
+        let mut token = std::sync::Arc::new(tokio::sync::Mutex::new(Some("last".to_string())));
+        let (old_queue, old_token) = (queue.clone(), token.clone());
+        new_ack_session(&mut queue, &mut token);
+        // The old session's waiting lists stop; the new session starts clean.
+        assert!(old_queue.ended.load(Relaxed));
+        assert!(!queue.ended.load(Relaxed));
+        assert!(token.try_lock().unwrap().is_none());
+        assert_eq!(old_token.try_lock().unwrap().as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn a_theme_link_that_failed_is_no_theme() {
+        let why = not_a_theme(StatusCode::NOT_FOUND, GITHUB_404).expect("a 404 is no theme");
+        assert_eq!(why, "the link answered 404 Not Found");
+        assert!(not_a_theme(StatusCode::INTERNAL_SERVER_ERROR, b":root{--a:#fff}").is_some());
+        // (A web page is no theme even when the link answered 200.)
+        assert!(not_a_theme(StatusCode::OK, GITHUB_404).unwrap().contains("web page"));
+        assert!(not_a_theme(StatusCode::OK, b"\xEF\xBB\xBF  <html><body>").is_some());
+    }
+
+    #[test]
+    fn css_is_a_theme() {
+        assert_eq!(not_a_theme(StatusCode::OK, b"@import url(https://a.example/b.css);\n:root{--a:#fff}"), None);
+        assert_eq!(not_a_theme(StatusCode::OK, b"\xEF\xBB\xBF/* a comment */ .x{}"), None);
+        assert_eq!(not_a_theme(StatusCode::OK, b"<!-- .x{color:red} -->"), None);
+        assert_eq!(not_a_theme(StatusCode::OK, b""), None);
+    }
 }

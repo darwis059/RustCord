@@ -70,6 +70,14 @@ pub struct Rejoin {
     pub why: String,
 }
 
+fn voice_session_changed(joined: &mut Option<String>, ready: Option<&str>) -> bool {
+    let Some(ready) = ready else { return false };
+    if joined.as_deref() == Some(ready) {
+        return false;
+    }
+    joined.replace(ready.to_owned()).is_some()
+}
+
 /// What a VOICE_STATE_UPDATE about yourself says to the call.
 #[derive(Debug, PartialEq)]
 enum OwnState {
@@ -105,6 +113,8 @@ fn own_voice_state(guild: Option<Id>, channel: Id, answered: bool, my_session: O
 pub struct DmCall {
     /// Who is still being rung.
     pub ringing: Vec<Id>,
+    /// The voice region the call runs in (streams in it ask for the same one).
+    pub region: Option<String>,
 }
 
 pub struct VoiceSession {
@@ -170,6 +180,10 @@ pub fn ping_color(ms: Option<u32>) -> Color32 {
     }
 }
 
+fn wait_for_voice_update(reason: &str) -> bool {
+    reason.ends_with("disconnected this device from the call") || reason.ends_with("(4022)")
+}
+
 /// Disconnect reasons that come back identically on every attempt, so an automatic rejoin
 /// only costs time: the channel runs without DAVE end-to-end encryption (RustCord joins
 /// only encrypted calls), Discord refused the credentials, or the endpoint was unusable.
@@ -213,6 +227,107 @@ pub enum OverlayNames {
     /// Only while they speak.
     Speaking,
     Never,
+}
+
+/// The Game Overlay's widgets (Discord's overlay widget types RustCord has).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OverlayWidgetKind {
+    Voice,
+    QuickActions,
+    Notifications,
+    Chat,
+}
+
+impl OverlayWidgetKind {
+    pub const ALL: [Self; 4] = [Self::Voice, Self::QuickActions, Self::Notifications, Self::Chat];
+}
+
+/// A Game Overlay widget: turned on or off, shown in game or not, and where
+/// it is: a distance in points from the screen's nearest edges, like the
+/// anchors Discord keeps.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OverlayWidget {
+    /// Turned on in the overlay's Widgets panel.
+    pub on: bool,
+    /// "Show window in game": on screen while the overlay is locked.
+    pub pinned: bool,
+    /// Quick Actions' "Make clickable in game".
+    pub clickable: bool,
+    /// From the left edge, or the right one when `right`.
+    pub x: f32,
+    /// From the top edge, or the bottom one when `bottom`.
+    pub y: f32,
+    pub right: bool,
+    pub bottom: bool,
+}
+
+impl Default for OverlayWidget {
+    fn default() -> Self {
+        Self { on: true, pinned: false, clickable: false, x: 24.0, y: 24.0, right: false, bottom: false }
+    }
+}
+
+/// Where the overlay's widgets are (Discord's default layout until moved).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OverlayLayout {
+    pub voice: OverlayWidget,
+    pub quick_actions: OverlayWidget,
+    pub notifications: OverlayWidget,
+    pub chat: OverlayWidget,
+}
+
+impl Default for OverlayLayout {
+    fn default() -> Self {
+        let w = OverlayWidget::default();
+        Self {
+            voice: OverlayWidget { pinned: true, ..w },
+            quick_actions: OverlayWidget { right: true, bottom: true, ..w },
+            notifications: OverlayWidget { pinned: true, right: true, y: 120.0, ..w },
+            chat: OverlayWidget { bottom: true, ..w },
+        }
+    }
+}
+
+impl OverlayLayout {
+    pub fn get(&self, kind: OverlayWidgetKind) -> &OverlayWidget {
+        match kind {
+            OverlayWidgetKind::Voice => &self.voice,
+            OverlayWidgetKind::QuickActions => &self.quick_actions,
+            OverlayWidgetKind::Notifications => &self.notifications,
+            OverlayWidgetKind::Chat => &self.chat,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: OverlayWidgetKind) -> &mut OverlayWidget {
+        match kind {
+            OverlayWidgetKind::Voice => &mut self.voice,
+            OverlayWidgetKind::QuickActions => &mut self.quick_actions,
+            OverlayWidgetKind::Notifications => &mut self.notifications,
+            OverlayWidgetKind::Chat => &mut self.chat,
+        }
+    }
+
+    /// "Reset Default Layout": every widget back where it starts, the ones
+    /// turned off staying off.
+    pub fn reset_places(&mut self) {
+        let fresh = Self::default();
+        for kind in OverlayWidgetKind::ALL {
+            let on = self.get(kind).on;
+            *self.get_mut(kind) = OverlayWidget { on, ..*fresh.get(kind) };
+        }
+    }
+}
+
+/// A game the Game Overlay is turned off for ("Overlay: Off").
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OverlayGame {
+    /// Its program's file name, lower case ("mygame.exe").
+    pub exe: String,
+    /// What it's called: its window's title, or its name in Registered Games.
+    pub name: String,
 }
 
 /// Voice & Video choices, saved in `<config>/voice.json` (per device, like Discord's).
@@ -280,13 +395,18 @@ pub struct VoicePrefs {
     /// voice activity. The key is a Windows virtual-key code (0: not set yet).
     pub push_to_talk: bool,
     pub ptt_key: u32,
-    /// System > Custom Keybinds: Toggle Mute and Toggle Deafen (Windows), a
-    /// virtual key with `overlay::MOD_*` modifier bits, as recorded by
-    /// `overlay::combo_pressed`; key 0: not set.
+    /// System > Custom Keybinds: Toggle Mute, Toggle Deafen, Toggle Screen
+    /// Share and Toggle Streamer Mode (Windows), a virtual key (a mouse button
+    /// too) with `overlay::MOD_*` modifier bits, as recorded by
+    /// `hotkey::toggle_combo_pressed`; key 0: not set.
     pub toggle_mute_key: u32,
     pub toggle_mute_mods: u32,
     pub toggle_deafen_key: u32,
     pub toggle_deafen_mods: u32,
+    pub toggle_screen_share_key: u32,
+    pub toggle_screen_share_mods: u32,
+    pub toggle_streamer_mode_key: u32,
+    pub toggle_streamer_mode_mods: u32,
     /// Input Profile → Custom: the processing switches are yours to set.
     pub custom_profile: bool,
     /// Chosen camera (`voice::CameraDevice::id`) and its name; `None`: the first one.
@@ -296,6 +416,9 @@ pub struct VoicePrefs {
     pub always_preview_video: bool,
     /// "Video Hardware Acceleration": streams and cameras encoded and decoded on the GPU.
     pub video_hardware_acceleration: bool,
+    /// Windows' "Fix Frozen Fullscreen Games": a shared game whose exclusive fullscreen froze
+    /// the stream gets a one pixel taller window while you stream it (`voice::set_fullscreen_fix`).
+    pub fullscreen_fix: bool,
     /// Go Live's Stream Mode, by Discord's preset numbers: 1 Gaming (smoother
     /// video), 2 Screenshare (clearer text), 3 Custom (golive.rs `PRESET_*`).
     pub stream_preset: u8,
@@ -304,22 +427,37 @@ pub struct VoicePrefs {
     pub stream_fps: u32,
     /// Go Live's "Mute stream audio": share the picture without the computer's sound.
     pub mute_stream_audio: bool,
-    /// Game Overlay (Windows, `overlay.rs`): your call shown over games.
-    /// Off until it is turned on.
+    /// Game Overlay (`overlay/`): Discord's in-game overlay, shown over
+    /// games. On for new Windows installs, as in Discord's desktop app (off
+    /// elsewhere, where it's new: Discord has none there); the switch of the
+    /// voice widget it replaces (saved under the same name) carries over, so
+    /// whoever had that one off keeps the overlay off.
     pub game_overlay: bool,
     /// Only while a game is in front, not over the desktop or other apps.
     pub overlay_only_in_games: bool,
-    /// "Display Users: Only while speaking".
+    /// Voice Widget "Display Users: Only While Speaking".
     pub overlay_only_speaking: bool,
     pub overlay_names: OverlayNames,
-    /// "Avatar Size: Large Avatars" (32 px instead of 24).
+    /// Voice Widget "Avatar Size: Large" (32 px instead of 24).
     pub overlay_large_avatars: bool,
-    /// "Toggle overlay lock": a Windows virtual-key code and its modifiers
+    /// Voice Widget "Max Users Displayed" (0: Off); 8 like Discord's.
+    pub overlay_max_users: u32,
+    /// "Toggle Overlay Lock": a Windows virtual-key code and its modifiers
     /// (`overlay::MOD_*`). Shift + ` by default, like Discord's.
     pub overlay_lock_key: u32,
     pub overlay_lock_mods: u32,
-    /// Where the overlay was put (screen pixels); `None`: the top left of the main screen.
-    pub overlay_pos: Option<(i32, i32)>,
+    /// "Enable overlay clickable regions": widgets made clickable in game
+    /// (and notifications) take clicks while the overlay is locked.
+    pub overlay_clickable: bool,
+    /// Overlay notifications: "Messages" (a notice for each text message
+    /// notification) and "Welcome" (a notice when the overlay opens).
+    pub overlay_notify_messages: bool,
+    pub overlay_notify_welcome: bool,
+    /// The overlay's widgets and where they are.
+    pub overlay_widgets: OverlayLayout,
+    /// Games the overlay is turned off for (Settings > Game Overlay > Games,
+    /// or Registered Games' "Overlay: Off").
+    pub overlay_off_games: Vec<OverlayGame>,
 }
 
 impl Default for VoicePrefs {
@@ -355,6 +493,10 @@ impl Default for VoicePrefs {
             sound_uses: Default::default(),
             push_to_talk: false,
             ptt_key: 0,
+            toggle_screen_share_key: 0,
+            toggle_screen_share_mods: 0,
+            toggle_streamer_mode_key: 0,
+            toggle_streamer_mode_mods: 0,
             toggle_mute_key: 0,
             toggle_mute_mods: 0,
             toggle_deafen_key: 0,
@@ -364,24 +506,44 @@ impl Default for VoicePrefs {
             camera_device_name: None,
             always_preview_video: false,
             video_hardware_acceleration: true,
+            fullscreen_fix: true,
             stream_preset: crate::golive::PRESET_GAMING,
             stream_resolution: 720,
             stream_fps: 30,
             mute_stream_audio: false,
-            game_overlay: false,
+            game_overlay: cfg!(windows),
             overlay_only_in_games: true,
             overlay_only_speaking: false,
             overlay_names: OverlayNames::Always,
-            overlay_large_avatars: false,
+            overlay_large_avatars: true,
+            overlay_max_users: 8,
             // Shift + ` (VK_OEM_3 with MOD_SHIFT).
             overlay_lock_key: 0xc0,
             overlay_lock_mods: 4,
-            overlay_pos: None,
+            overlay_clickable: true,
+            overlay_notify_messages: true,
+            overlay_notify_welcome: true,
+            overlay_widgets: OverlayLayout::default(),
+            overlay_off_games: Vec::new(),
         }
     }
 }
 
 impl VoicePrefs {
+    /// Whether the Game Overlay shows over a game (its program's file name).
+    pub fn overlay_on_for(&self, exe: &str) -> bool {
+        !self.overlay_off_games.iter().any(|g| g.exe == exe)
+    }
+
+    /// A game's "Overlay: On / Off" button.
+    pub fn toggle_overlay_for(&mut self, exe: &str, name: &str) {
+        if self.overlay_on_for(exe) {
+            self.overlay_off_games.push(OverlayGame { exe: exe.to_string(), name: name.to_string() });
+        } else {
+            self.overlay_off_games.retain(|g| g.exe != exe);
+        }
+    }
+
     /// "Reset Voice Settings": everything back to default but your choices about
     /// particular people and sounds.
     pub fn reset(&mut self) {
@@ -400,6 +562,24 @@ impl VoicePrefs {
         self.toggle_mute_mods = old.toggle_mute_mods;
         self.toggle_deafen_key = old.toggle_deafen_key;
         self.toggle_deafen_mods = old.toggle_deafen_mods;
+        self.toggle_screen_share_key = old.toggle_screen_share_key;
+        self.toggle_screen_share_mods = old.toggle_screen_share_mods;
+        self.toggle_streamer_mode_key = old.toggle_streamer_mode_key;
+        self.toggle_streamer_mode_mods = old.toggle_streamer_mode_mods;
+        // (The Game Overlay has a settings page of its own.)
+        self.game_overlay = old.game_overlay;
+        self.overlay_only_in_games = old.overlay_only_in_games;
+        self.overlay_only_speaking = old.overlay_only_speaking;
+        self.overlay_names = old.overlay_names;
+        self.overlay_large_avatars = old.overlay_large_avatars;
+        self.overlay_max_users = old.overlay_max_users;
+        self.overlay_lock_key = old.overlay_lock_key;
+        self.overlay_lock_mods = old.overlay_lock_mods;
+        self.overlay_clickable = old.overlay_clickable;
+        self.overlay_notify_messages = old.overlay_notify_messages;
+        self.overlay_notify_welcome = old.overlay_notify_welcome;
+        self.overlay_widgets = old.overlay_widgets;
+        self.overlay_off_games = old.overlay_off_games;
     }
 
     /// A toggle keybind as (key, modifiers), `None` while not set.
@@ -407,6 +587,8 @@ impl VoicePrefs {
         let (key, mods) = match which {
             crate::hotkey::Toggle::Mute => (self.toggle_mute_key, self.toggle_mute_mods),
             crate::hotkey::Toggle::Deafen => (self.toggle_deafen_key, self.toggle_deafen_mods),
+            crate::hotkey::Toggle::ScreenShare => (self.toggle_screen_share_key, self.toggle_screen_share_mods),
+            crate::hotkey::Toggle::StreamerMode => (self.toggle_streamer_mode_key, self.toggle_streamer_mode_mods),
         };
         (key != 0).then_some((key, mods))
     }
@@ -417,6 +599,8 @@ impl VoicePrefs {
         match which {
             crate::hotkey::Toggle::Mute => (self.toggle_mute_key, self.toggle_mute_mods) = (key, mods),
             crate::hotkey::Toggle::Deafen => (self.toggle_deafen_key, self.toggle_deafen_mods) = (key, mods),
+            crate::hotkey::Toggle::ScreenShare => (self.toggle_screen_share_key, self.toggle_screen_share_mods) = (key, mods),
+            crate::hotkey::Toggle::StreamerMode => (self.toggle_streamer_mode_key, self.toggle_streamer_mode_mods) = (key, mods),
         }
     }
 
@@ -530,11 +714,11 @@ impl VoiceUi {
     pub fn apply(&self) {
         voice::set_audio_settings(&self.prefs.audio());
         voice::set_video_hardware_acceleration(self.prefs.video_hardware_acceleration);
+        voice::set_fullscreen_fix(self.prefs.fullscreen_fix);
         // (Push to Talk without a key yet would mute you for good: voice activity until one is set.)
         crate::hotkey::set_push_to_talk((self.prefs.push_to_talk && self.prefs.ptt_key != 0).then_some(self.prefs.ptt_key));
-        use crate::hotkey::Toggle;
         let toggle = |which| self.prefs.toggle_key(which).filter(|_| !self.prefs.toggle_is_push_to_talk(which));
-        crate::hotkey::set_toggle_keys(toggle(Toggle::Mute), toggle(Toggle::Deafen));
+        crate::hotkey::set_toggle_keys(crate::hotkey::Toggle::ALL.map(toggle));
     }
 
     /// Whether the mic test is running. One that stopped by itself (its idle
@@ -761,7 +945,8 @@ impl RustCord {
         let ringing: Vec<Id> = d["ringing"].as_array().into_iter().flatten().filter_map(Id::from_value).collect();
         let me = self.store.me_id();
         log::info!("call: {name} in {channel}, ringing {} ({})", ringing.len(), if me.is_some_and(|m| ringing.contains(&m)) { "including you" } else { "not you" });
-        self.calls.insert(channel, DmCall { ringing });
+        let region = d["region"].as_str().map(str::to_string);
+        self.calls.insert(channel, DmCall { ringing, region });
     }
 
     /// The DM header's video call button: the call, with the camera on once
@@ -875,7 +1060,7 @@ impl RustCord {
             if kind != "connected" && !self.calls.contains_key(&channel) && !self.dismissed_calls.contains(&channel) {
                 let other = self.store.channels.get(&channel).and_then(|c| c.recipients.first().map(|u| u.id));
                 let ringing = if kind == "incoming" { vec![me] } else { other.into_iter().collect() };
-                self.calls.insert(channel, DmCall { ringing });
+                self.calls.insert(channel, DmCall { ringing, region: None });
             }
         }
         if let Some(channel) = self.ring_when_connected {
@@ -954,9 +1139,27 @@ impl RustCord {
         }
         let Some(user) = self.store.me_id() else { return };
         self.spotify_at = Some(Instant::now());
-        let share = self.sharing_activity();
+        // Not "Share my activity": as in Discord's client, that hides games
+        // but not Spotify, which only the connection's "Display Spotify as
+        // your status" hides (the poll checks it). So GameActivityToggle can
+        // hide the game and keep the music showing (#466).
         let fresh = std::mem::take(&mut self.spotify_fresh);
-        self.backend.send(Command::SpotifyPoll { share, user, fresh });
+        self.backend.send(Command::SpotifyPoll { user, fresh });
+    }
+
+    /// What SoundCloud plays in a browser goes into your presence ("Listening
+    /// to SoundCloud", see `soundcloud`) while online; off with "Share my
+    /// activity", or Activity Privacy's SoundCloud switch. The backend is told
+    /// when that changes and after each new session; it hears of songs itself.
+    pub fn soundcloud_tick(&mut self) {
+        if self.demo {
+            return;
+        }
+        let share = self.conn == crate::app::ConnState::Online && self.sharing_activity() && self.prefs.soundcloud_status;
+        if self.soundcloud_sent != Some(share) {
+            self.soundcloud_sent = Some(share);
+            self.backend.send(Command::SoundCloud { share });
+        }
     }
 
     /// Discord's "Share my activity" is on, as far as is known: not until the
@@ -1424,7 +1627,7 @@ impl RustCord {
         let Some(v) = self.voice.as_mut() else { return };
         if v.attempt >= REJOIN_BACKOFF.len() {
             log::warn!("voice: giving up after {} rejoins: {why}", v.attempt);
-            self.toast(crate::i18n::trf("Couldn't reconnect to voice: {why}", &[("why", &why)]), true);
+            self.toast(crate::i18n::trf("Couldn't reconnect to voice: {why}", &[("why", &crate::i18n::tr(&why))]), true);
             self.leave_voice();
             return;
         }
@@ -1459,19 +1662,13 @@ impl RustCord {
                 log::info!("voice: this account is in voice elsewhere (channel {ch})");
             }
         }
-        let same_session = self.voice.as_ref().is_some_and(|v| v.gateway_session.is_some() && v.gateway_session == self.store.session_id);
-        if same_session {
-            // The READY of the session the join was sent on: the voice state stands.
+        let Some(v) = self.voice.as_mut() else { return };
+        if v.rejoin.is_some() || !voice_session_changed(&mut v.gateway_session, self.store.session_id.as_deref()) {
             return;
         }
-        if self.voice.as_ref().is_some_and(|v| v.rejoin.is_none()) {
-            if let Some(v) = self.voice.as_mut() {
-                // Not a failure of the call itself: don't spend the backoff on it.
-                v.attempt = v.attempt.saturating_sub(1);
-                v.gateway_session = self.store.session_id.clone();
-            }
-            self.schedule_rejoin(crate::i18n::tr("the connection to Discord was renewed").into());
-        }
+        // Not a failure of the call itself: don't spend the backoff on it.
+        v.attempt = v.attempt.saturating_sub(1);
+        self.schedule_rejoin(crate::i18n::tr("the connection to Discord was renewed").into());
     }
 
     /// Drives rejoins and the join timeout; cheap, runs every frame.
@@ -1600,7 +1797,7 @@ impl RustCord {
                     // Close 4014: moved or disconnected by a moderator, or the channel was
                     // deleted. Send nothing, as Discord's client: a move brings a new voice
                     // server, anything else a voice state with no channel.
-                    Some(r) if r.ends_with("disconnected this device from the call") => {
+                    Some(r) if wait_for_voice_update(&r) => {
                         v.started = false;
                         v.connected = false;
                         v.dropped = true;
@@ -1984,6 +2181,18 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_voice_join_adopts_its_first_gateway_session() {
+        let mut joined = None;
+        assert!(!voice_session_changed(&mut joined, Some("first")));
+        assert_eq!(joined.as_deref(), Some("first"));
+        assert!(!voice_session_changed(&mut joined, Some("first")));
+        assert!(!voice_session_changed(&mut joined, None));
+        assert_eq!(joined.as_deref(), Some("first"));
+        assert!(voice_session_changed(&mut joined, Some("second")));
+        assert!(!voice_session_changed(&mut joined, Some("second")));
+    }
+
+    #[test]
     fn your_own_voice_state_is_read_against_the_call() {
         let (guild, here, there) = (Some(Id(1)), Id(10), Id(11));
         let state = |g: u64, c: Option<u64>, session: &str| serde_json::json!({ "guild_id": g.to_string(), "channel_id": c.map(|c| c.to_string()), "session_id": session });
@@ -2007,6 +2216,15 @@ mod tests {
         assert_eq!(endpoint_name("wss://rotterdam1234.discord.media"), "rotterdam1234");
         assert_eq!(ping_color(Some(23)), VOICE_GREEN);
         assert_eq!(ping_color(Some(400)), VOICE_RED);
+    }
+
+    #[test]
+    fn a_voice_move_waits_for_the_gateway_instead_of_rejoining() {
+        assert!(wait_for_voice_update("Discord disconnected this device from the call"));
+        assert!(wait_for_voice_update("Discord voice call was terminated (4022)"));
+        assert!(!wait_for_voice_update("Discord voice disconnected this device: rate limited (4021)"));
+        assert!(!wait_for_voice_update("Discord voice session is no longer valid; rejoin the call (4006)"));
+        assert!(!wait_for_voice_update("Voice connection timed out"));
     }
 
     #[test]

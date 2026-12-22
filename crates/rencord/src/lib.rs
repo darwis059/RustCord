@@ -11,6 +11,7 @@
 pub mod plugins;
 pub mod settings;
 pub mod theme;
+pub mod wasm;
 
 pub use settings::{PluginSettings, SettingDef, SettingKind, SettingValue};
 
@@ -29,6 +30,39 @@ pub struct PluginMeta {
     /// The Vencord plugin this recreates, if any.
     pub vencord_equivalent: Option<&'static str>,
     pub default_enabled: bool,
+    /// Where Settings > Plugins lists it.
+    pub category: Category,
+}
+
+/// The groups Settings > Plugins sorts plugins into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Category {
+    /// Writing, reading and keeping messages.
+    Chat,
+    /// How RustCord looks.
+    Appearance,
+    ServersAndChannels,
+    FriendsAndProfiles,
+    VoiceAndVideo,
+    /// Pictures, files, GIFs, emojis and music.
+    Media,
+    PrivacyAndSafety,
+    /// Everything else.
+    Utility,
+}
+
+impl Category {
+    /// In the order Settings shows them.
+    pub const ALL: [Category; 8] = [
+        Category::Chat,
+        Category::Appearance,
+        Category::ServersAndChannels,
+        Category::FriendsAndProfiles,
+        Category::VoiceAndVideo,
+        Category::Media,
+        Category::PrivacyAndSafety,
+        Category::Utility,
+    ];
 }
 
 /// Context handed to every hook.
@@ -51,6 +85,15 @@ pub struct MessageAction {
     pub id: &'static str,
     pub label: String,
     pub danger: bool,
+    /// Also a button on the message's hover bar (Vencord's message popover
+    /// buttons), drawn with this icon.
+    pub hover_bar: Option<ActionIcon>,
+}
+
+/// The icons a plugin's message action can have on the hover bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionIcon {
+    Translate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +102,10 @@ pub enum ActionOutcome {
     RemoveMessage,
     /// Open this address in the browser (the client opens https ones only).
     OpenUrl(String),
+    /// Translate the message's text on this PC: from a language tag ("pt")
+    /// or the one it's in (`None`), into one or RustCord's language
+    /// (`None`). It takes the text's place, or with `below` shows under it.
+    Translate { from: Option<String>, to: Option<String>, below: bool },
 }
 
 /// A Rencord plugin. Every hook has a no-op default, so a plugin only
@@ -154,6 +201,7 @@ struct ConfigFile {
 }
 
 pub struct Rencord {
+    pub external: wasm::External,
     entries: Vec<Entry>,
     path: Option<PathBuf>,
     me: Option<Id>,
@@ -205,7 +253,7 @@ impl Rencord {
             })
             .collect();
 
-        let mut r = Self { entries, path, me: None, theme: file.theme };
+        let mut r = Self { entries, path, me: None, theme: file.theme, external: Default::default() };
         let me = r.me;
         for e in r.entries.iter_mut().filter(|e| e.enabled) {
             e.guarded(me, (), |p, cx| p.start(cx));
@@ -242,6 +290,9 @@ impl Rencord {
     }
 
     pub fn set_me(&mut self, me: Option<Id>) {
+        if self.me != me {
+            self.external = Default::default();
+        }
         self.me = me;
     }
 
@@ -293,11 +344,19 @@ impl Rencord {
     }
 
     pub fn before_send(&mut self, msg: &mut OutgoingMessage) -> bool {
-        self.each(|p, cx| p.before_send(cx, msg))
+        let allowed = self.each(|p, cx| p.before_send(cx, msg));
+        if allowed && msg.voice.is_none() {
+            self.external.filter(false, &mut msg.content);
+        }
+        allowed
     }
 
     pub fn before_edit(&mut self, channel: Id, content: &mut String) -> bool {
-        self.each(|p, cx| p.before_edit(cx, channel, content))
+        let allowed = self.each(|p, cx| p.before_edit(cx, channel, content));
+        if allowed {
+            self.external.filter(true, content);
+        }
+        allowed
     }
 
     pub fn message_create(&mut self, msg: &mut Message) {
