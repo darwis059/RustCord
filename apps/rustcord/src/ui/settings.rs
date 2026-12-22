@@ -2559,6 +2559,7 @@ impl RustCord {
             crate::features::apply_zoom(ui.ctx(), self.prefs.zoom);
             self.save_prefs();
         }
+        self.window_transparency_settings(ui, t);
         ui.add_space(12.0);
         note(ui, t, "Custom themes and QuickCSS are under RustCord → Themes.");
         if related(ui, t, "accessibility", "Accessibility", "Change saturation of colours, enable high-contrast mode and more") {
@@ -2576,7 +2577,7 @@ impl RustCord {
             self.apply_theme();
         }
         if picked.transparency_moved {
-            self.theme.glass_clear = (self.prefs.glass_transparency / 100.0).clamp(0.0, 1.0);
+            self.sync_glass();
         }
         // (The window follows on the next frame, see `sync_backdrop`.)
         if picked.transparency_done || picked.unfocused_changed {
@@ -2981,6 +2982,13 @@ impl RustCord {
             } else {
                 note(ui, t, "Clicking X closes RustCord: this desktop doesn't show notification-area icons.");
             }
+            if cfg!(target_os = "linux") {
+                let shown = crate::window_buttons::shown(self.prefs.window_buttons);
+                if let Some(v) = toggle_row(ui, t, "Show Window Buttons", "Minimize, Maximize and Close in RustCord's title bar. Tiling window managers (i3, sway, Hyprland and the like) arrange windows themselves, so there RustCord leaves them out unless this is on.", shown) {
+                    self.prefs.window_buttons = Some(v);
+                    self.save_prefs();
+                }
+            }
             if cfg!(windows) {
                 if let Some(v) = toggle_row(ui, t, "Use Windows' Title Bar", "Show Windows' own title bar and window frame instead of RustCord's. Some older graphics drivers draw RustCord's out of place (a black bar at the top, clicks landing below the pointer); RustCord switches by itself when it sees that.", self.native_frame) {
                     self.set_windows_title_bar(ui.ctx(), v);
@@ -3202,9 +3210,8 @@ impl RustCord {
 
     fn developer_tab(&mut self, ui: &mut Ui, t: &Theme) {
         section(ui, t, 0, "Developer");
-        if self.settings_ready(ui, t) {
-            self.discord_toggle(ui, t, "developer_mode", "Developer Mode", "Developer Mode exposes context menu items helpful for people writing apps using the Discord API.", false, false);
-        }
+        // Saved where Discord web keeps it, and where every menu reads it.
+        self.proto_toggle(ui, t, super::favorites::DEVELOPER_MODE, "Developer Mode", "Developer Mode exposes context menu items helpful for people writing apps using the Discord API.", false, false, false);
         soon(ui, t, "Application Test Mode", "Enter your Discord application ID to enable test mode for that application.");
     }
 
@@ -3273,6 +3280,7 @@ impl RustCord {
             }
         }
         self.theme_wallpaper_settings(ui, t);
+        self.theme_window_settings(ui, t);
 
         divider(ui, t);
         subheading(ui, t, "QuickCSS");
@@ -3380,14 +3388,96 @@ impl RustCord {
         };
         note(ui, t, &status);
         if self.theme_extra.wallpaper_texture.is_some() {
-            let (moved, done) = super::voice_menu::slider_row(ui, t, egui::Id::new("theme_wallpaper_clear"), "Transparency", &mut self.prefs.glass_transparency, 100.0);
-            if moved {
-                self.theme.glass_clear = (self.prefs.glass_transparency / 100.0).clamp(0.0, 1.0);
-            }
-            if done {
+            self.glass_transparency_slider(ui, t, "theme_wallpaper_clear");
+            note(ui, t, "How much of the wallpaper shows through RustCord's panels.");
+        }
+    }
+
+    /// Under a theme made for a see-through window (Discord Mica): whether
+    /// this system makes one, what shows through it (Windows' materials, as
+    /// Vesktop offers them) and how much shows through its panels.
+    fn theme_window_settings(&mut self, ui: &mut Ui, t: &Theme) {
+        use crate::backdrop::Material;
+        if !self.theme_report.as_ref().is_some_and(|r| r.clear_window) {
+            return;
+        }
+        ui.add_space(16.0);
+        subheading(ui, t, "See-through window");
+        if !self.window_see_through() {
+            note(ui, t, "The see-through window needs Windows 11 22H2 or later, so here the panels stay opaque.");
+            return;
+        }
+        note(ui, t, "The theme is made for a see-through window, so what is behind RustCord shows through its panels.");
+        // (The macOS UI theme's window is always Acrylic.)
+        if !self.prefs.ui_theme.see_through() {
+            let current = Material::CHOICES.iter().position(|m| *m == self.prefs.see_through_material).unwrap_or(0);
+            let desc = match Material::CHOICES[current] {
+                Material::Mica => "Your desktop wallpaper, blurred and tinted: the windows behind RustCord don't show. Windows turns it plain while another window is in use.",
+                Material::MicaAlt => "Mica with more of your wallpaper's colour, as Windows' tabbed windows have it. Windows turns it plain while another window is in use.",
+                // (The last two are the window transparency slider's, never picked here.)
+                Material::Acrylic | Material::Blurred | Material::Clear => "What is behind RustCord, other windows included, blurred.",
+            };
+            let names = Material::CHOICES.map(Material::name);
+            // (The window follows on the next frame, see `sync_backdrop`.)
+            if let Some(i) = choice_row(ui, t, "see_through_material", "Window material", desc, &names, current) {
+                self.prefs.see_through_material = Material::CHOICES[i];
                 self.save_prefs();
             }
-            note(ui, t, "How much of the wallpaper shows through RustCord's panels.");
+            if matches!(self.prefs.see_through_material, Material::Mica | Material::MicaAlt) {
+                note(ui, t, "Mica shows the wallpaper set in Windows Settings, not a live one from an app such as Wallpaper Engine. Acrylic shows that too.");
+            }
+            if self.prefs.see_through_material == Material::Acrylic {
+                let desc = "When off, RustCord turns solid while you use another window, like Windows' own see-through windows.";
+                if let Some(on) = toggle_row(ui, t, "Stay see-through when unfocused", desc, self.prefs.glass_unfocused) {
+                    self.prefs.glass_unfocused = on;
+                    self.save_prefs();
+                }
+            }
+        }
+        self.glass_transparency_slider(ui, t, "theme_window_clear");
+        note(ui, t, "How much of what is behind RustCord shows through its window.");
+    }
+
+    /// The see-through panels' Transparency (the macOS UI theme's setting too).
+    fn glass_transparency_slider(&mut self, ui: &mut Ui, t: &Theme, id: &str) {
+        let (moved, done) = super::voice_menu::slider_row(ui, t, egui::Id::new(id), "Transparency", &mut self.prefs.glass_transparency, 100.0);
+        if moved {
+            self.sync_glass();
+        }
+        if done {
+            self.save_prefs();
+        }
+    }
+
+    /// Appearance → Window Transparency, for every colour theme.
+    fn window_transparency_settings(&mut self, ui: &mut Ui, t: &Theme) {
+        ui.add_space(16.0);
+        subheading(ui, t, "Window Transparency");
+        note(ui, t, "Let what is behind RustCord, such as your wallpaper, show through your colour theme. 0% turns it off.");
+        if self.theme_brings_transparency() {
+            note(ui, t, "Your theme decides this itself.");
+            return;
+        }
+        let (moved, done) = super::voice_menu::slider_row(ui, t, egui::Id::new("window_transparency"), "Transparency", &mut self.prefs.window_transparency, 100.0);
+        if moved {
+            self.prefs.window_transparency = self.prefs.window_transparency.round();
+            self.sync_glass();
+        }
+        if done {
+            self.save_prefs();
+            // (The text's colours go with it.)
+            self.apply_theme();
+        }
+        if self.prefs.window_transparency <= 0.0 {
+            return;
+        }
+        if cfg!(windows) {
+            if let Some(on) = toggle_row(ui, t, "Blur what is behind", "Text is easier to read over a blurred background. Off shows it sharp.", self.prefs.window_blur) {
+                self.prefs.window_blur = on;
+                self.save_prefs();
+            }
+        } else if !self.window_see_through() {
+            note(ui, t, "Restart RustCord to see it.");
         }
     }
 }
@@ -3560,7 +3650,14 @@ impl RustCord {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let b = if recording { primary_button(ui, t, "Press a key…") } else { secondary_button(ui, t, if combo.is_none() { "Record Keybind" } else { "Edit Keybind" }) };
                 if b.clicked() {
-                    ui.data_mut(|d| if recording { d.remove::<Toggle>(rec_id) } else { d.insert_temp(rec_id, which) });
+                    ui.data_mut(|d| {
+                        d.remove::<u32>(rec_id.with("alone"));
+                        if recording {
+                            d.remove::<Toggle>(rec_id);
+                        } else {
+                            d.insert_temp(rec_id, which);
+                        }
+                    });
                 }
                 if combo.is_some() && !recording {
                     ui.add_space(8.0);
@@ -3589,11 +3686,31 @@ impl RustCord {
             Toggle::Mute | Toggle::Deafen => {}
         }
         if recording {
-            note(ui, t, "Hold Shift, Ctrl or Alt and press a key, or press an F key or a side mouse button.");
+            note(ui, t, "Hold Shift, Ctrl or Alt and press a key, or press an F key, a side mouse button, or Shift, Ctrl or Alt on its own.");
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                ui.data_mut(|d| d.remove::<Toggle>(rec_id));
+            // Shift, Ctrl or Alt on its own: the one held so far (0 once two
+            // were), recorded when it's let go with no key pressed with it.
+            let alone_id = rec_id.with("alone");
+            let alone = ui.data(|d| d.get_temp::<u32>(alone_id));
+            let pressed = if ui.input(|i| i.key_pressed(Key::Escape)) {
+                ui.data_mut(|d| {
+                    d.remove::<Toggle>(rec_id);
+                    d.remove::<u32>(alone_id);
+                });
+                None
             } else if let Some(c) = crate::hotkey::toggle_combo_pressed().filter(|(key, _)| *key != 0x1b) {
+                ui.data_mut(|d| d.remove::<u32>(alone_id));
+                Some(c)
+            } else {
+                match (crate::hotkey::modifier_key_down(), alone) {
+                    (Some(vk), None) => ui.data_mut(|d| d.insert_temp(alone_id, vk)),
+                    (Some(vk), Some(held)) if vk != held => ui.data_mut(|d| d.insert_temp(alone_id, 0u32)),
+                    (None, Some(_)) => ui.data_mut(|d| d.remove::<u32>(alone_id)),
+                    _ => {}
+                }
+                alone.filter(|vk| *vk != 0 && crate::hotkey::modifier_key_down().is_none()).map(|vk| (vk, 0))
+            };
+            if let Some(c) = pressed {
                 // (Another toggle's shortcut can't be this one's too, nor one
                 // that a press of it would also set off.)
                 if Toggle::ALL.into_iter().filter(|o| *o != which).all(|o| self.voice_ui.prefs.toggle_key(o).is_none_or(|other| !crate::hotkey::combos_overlap(other, c))) {
@@ -4205,14 +4322,18 @@ impl RustCord {
         }
         let status = updater.status();
         let ready = matches!(status, crate::updater::Status::Ready(_));
+        let found = matches!(status, crate::updater::Status::Found(_));
         let out = if let crate::updater::Status::Available(v) = &status { Some(v.clone()) } else { None };
         let (title, desc) = update_status(&status, updater.enabled());
-        if button_row(ui, t, &title, &desc, if ready { "Restart" } else if out.is_some() { "Open Releases" } else { "Check for Updates" }, ButtonKind::Secondary) && !status.busy() {
+        if button_row(ui, t, &title, &desc, if ready { "Restart" } else if found { "Update" } else if out.is_some() { "Open Releases" } else { "Check for Updates" }, ButtonKind::Secondary) && !status.busy() {
             if let Some(version) = out {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(crate::updater::release_page(&version)));
             } else if ready {
                 self.install_update(ui.ctx());
+            } else if found {
+                updater.install_found();
             } else {
+                self.update_declined = None;
                 updater.check_now();
             }
         }
@@ -4234,6 +4355,7 @@ fn update_status(status: &crate::updater::Status, automatic: bool) -> (String, S
         Status::Downloading { version, done, total } => (crate::i18n::trf("Downloading RustCord {version}\u{2026}", &[("version", version)]), crate::i18n::trf("{done} of {total} MB", &[("done", &format!("{:.1}", mb(*done))), ("total", &format!("{:.1}", mb(*total)))])),
         Status::Installing(version) => (crate::i18n::trf("Installing RustCord {version}\u{2026}", &[("version", version)]), String::new()),
         Status::Ready(version) => (crate::i18n::trf("RustCord {version} is ready", &[("version", version)]), "It's installed and starts the next time RustCord does. Restart to use it now.".into()),
+        Status::Found(version) => (crate::i18n::trf("RustCord {version} is out", &[("version", version)]), super::updates::FOUND_BODY.into()),
         Status::Available(version) => (crate::i18n::trf("RustCord {version} is out", &[("version", version)]), "Get it from the releases page.".into()),
         Status::Failed(e) => ("Couldn't update".into(), format!("{e}.")),
     }

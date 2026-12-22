@@ -19,9 +19,9 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 
 [![Release](https://img.shields.io/github/v/release/VRonGitHub/RustCord?label=release&color=5865F2)](https://github.com/VRonGitHub/RustCord/releases)
 [![Downloads](https://img.shields.io/github/downloads/VRonGitHub/RustCord/total?color=3ba55c)](https://github.com/VRonGitHub/RustCord/releases)
-[![Stars](https://img.shields.io/github/stars/VRonGitHub/RustCord?color=f0b232)](https://github.com/VRonGitHub/RustCord/stargazers)
-![Rust](https://img.shields.io/badge/rust-1.98%2B-dea584?logo=rust)
-![UI](https://img.shields.io/badge/ui-egui%20%2F%20OpenGL-e67e22)
+[![Stars](https://img.shields.io/github/stars/VRonGitHub/RustCord?style=flat&logo=github&color=f0b232)](https://github.com/VRonGitHub/RustCord/stargazers)
+![Rust](https://img.shields.io/badge/rust-1.98%2B-e67e22?logo=rust)
+![UI](https://img.shields.io/badge/ui-egui%20%2F%20OpenGL-eb459e)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20(experimental)-0078d6)
 [![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-ed4245)](LICENSE)
 
@@ -65,6 +65,7 @@ Windows 10 (1903 or newer) or Windows 11. No administrator rights needed.
 
 Download **`RustCordSetup-<version>.exe`** from
 [Releases](https://github.com/VRonGitHub/RustCord/releases/latest) and run it.
+On Windows on ARM, use **`RustCordSetup-<version>-arm64.exe`**.
 
 - The installer isn't code-signed, so SmartScreen may warn the first time: **More info → Run anyway**.
 - RustCord then keeps itself up to date (turn that off in **Settings → About**). Running a newer
@@ -104,7 +105,9 @@ sudo pacman -S webkit2gtk-4.1          # Arch
 
 Download **`RustCord-<version>-linux-x86_64.tar.gz`** from
 [Releases](https://github.com/VRonGitHub/RustCord/releases/latest), unpack it and run
-`install.sh`. It installs RustCord for your account only (no root) and adds it to your app menu:
+`install.sh`. On ARM64, download **`RustCord-<version>-linux-aarch64.tar.gz`** and use
+`aarch64` in place of `x86_64` below. The script installs RustCord for your account only
+(no root) and adds it to your app menu:
 
 ```sh
 tar -xzf RustCord-<version>-linux-x86_64.tar.gz
@@ -483,6 +486,8 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 
 - Voice channels and calls: mute, deafen, devices, volumes, Voice Isolation (noise suppression),
   echo cancellation (WebRTC's AEC3), ping stats and automatic rejoin
+- Pop a server call out into a window of its own, as in Discord's desktop app: streams keep
+  playing there while the main window is minimized or in the tray
 - Calls start in the voice region closest to you: RustCord measures the regions as Discord's
   desktop app does (Discord in a browser can't), and streams follow the channel's Region Override.
   Voice playback adapts its delay to a jittery connection and rebuilds lost packets from the
@@ -535,7 +540,7 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
 - UI Themes (Settings → Appearance): Classic, Discord's look; macOS, with a see-through window
   (Windows 11), a Dock-like server list and rounder controls; or Horizontal, with the server list
   along the top, so the channels and chat get the full width
-- Discord's font (gg sans), icons and layout sizes, including a resizable sidebar
+- Discord's font (gg sans, downloaded from Discord at the first start), icons and layout sizes, including a resizable sidebar
 - RustCord's menus and settings in all 32 of Discord's languages, following your account's
   language (Settings → Language & Time)
 - Vencord and BetterDiscord themes, a themes folder and wallpapers through [Rencord](#rencord)
@@ -657,7 +662,9 @@ QuickCSS, and lists the `.css` files in RustCord's themes folder (Open Themes Fo
 File…, or drop one onto the page), one switched on at a time. Rencord follows a theme's `@import`s
 (https only), resolves its CSS variables (ClearVision's and CSS's relative colours too) and maps
 its colours onto RustCord. A wallpaper the theme names (`--background-image`, https only) shows
-behind see-through panels, with a Transparency slider. The font a theme names (`font-family` on
+behind see-through panels, with a Transparency slider. A theme made for a see-through window
+(Discord Mica and others that clear the page's background) gets one with Windows 11's Mica behind
+its panels; elsewhere its see-through colours lie over the base theme's. The font a theme names (`font-family` on
 `*`, `body` or `:root`, or `--font-primary` / `--font-code`) is used when it's installed on the
 PC; layout rules don't carry over.
 
@@ -809,7 +816,7 @@ rustcord-uninstall.exe /S [--delete-data]
 | `crates/discord` | Discord's data models, REST client with rate-limit pacing, gateway |
 | `crates/voice` | Voice calls, camera and Go Live, with end-to-end encryption |
 | `crates/rencord` | Plugin API, built-in plugins and the theme translator |
-| `crates/vendor` | egui's window loop, renderer and text engine, patched so text looks as it does in Chrome and a frame that changes nothing isn't drawn |
+| `crates/vendor` | egui's window loop, renderer and text engine, patched so text looks as it does in Chrome and a frame that changes nothing isn't drawn, and cpal (microphone and speakers) with a fix for virtual microphones |
 | `server` | The optional registry behind the RustCord badge (a Cloudflare Worker) |
 
 <a id="faq"></a>
@@ -879,7 +886,8 @@ cargo test --workspace
 cargo clippy --workspace
 ```
 
-By contributing you agree that your contribution is released under the project's licence.
+By contributing you agree that your contribution is released under the project's licence, and that it
+may move to GPL-3.0 with RustCord (see [CONTRIBUTING.md](CONTRIBUTING.md#licence)).
 
 Found a security problem? Please [report it privately](https://github.com/VRonGitHub/RustCord/security/advisories/new)
 instead of opening an issue (see [SECURITY.md](SECURITY.md)).
