@@ -42,6 +42,9 @@ pub struct LoginState {
     pub open_error: Option<String>,
     /// It couldn't because this PC has no WebView2 Runtime.
     pub no_runtime: bool,
+    /// The login page has shown nothing for a while, and the notice bar that says so.
+    pub slow: bool,
+    pub slow_notice: bool,
     /// Where the login page goes: under the title bar and the notice bar.
     pub webview_rect: Option<egui::Rect>,
 }
@@ -86,6 +89,10 @@ pub struct EditState {
     pub channel: Id,
     pub msg: Id,
     pub text: String,
+    /// `text` as the box opened with it: saving that changes nothing.
+    pub before: String,
+    /// Where the edit box is this frame (the "@" list goes beside it).
+    pub rect: Option<egui::Rect>,
     /// Focus the edit box on the next frame it's drawn.
     pub focus: bool,
 }
@@ -261,6 +268,9 @@ pub struct RustCord {
     pub scroll_marks: std::cell::RefCell<HashMap<Id, (Id, f32)>>,
     /// Messages and reactions moving in and out of the open chat.
     pub message_motion: std::cell::RefCell<crate::ui::message_motion::MessageMotion>,
+    /// Parsed markdown the message list keeps between frames (see
+    /// `ui::chat_cache`).
+    pub chat_cache: std::cell::RefCell<crate::ui::chat_cache::ChatCaches>,
     /// Your edits and deletes shown before Discord answered, oldest first:
     /// (message, deleted, the message as it was), put back if it refuses.
     unconfirmed: Vec<(Id, bool, Message)>,
@@ -734,6 +744,8 @@ pub struct RustCord {
     /// see-through unfocused, material), so the system is asked again only
     /// when one of them changes.
     backdrop_asked: Option<(bool, bool, bool, crate::backdrop::Material)>,
+    /// When its tint was last checked (`backdrop::keep_tint`).
+    backdrop_checked: Option<Instant>,
     /// The window is see-through now (the macOS UI theme, or a theme made
     /// for a see-through window, where the system can).
     see_through: bool,
@@ -938,6 +950,7 @@ impl RustCord {
             fold_save_at: None,
             scroll_marks: Default::default(),
             message_motion: Default::default(),
+            chat_cache: Default::default(),
             unconfirmed: Vec::new(),
             relationship_undo: HashMap::new(),
             status_undo: None,
@@ -1195,6 +1208,7 @@ impl RustCord {
             update_declined: None,
             corners_rounded: false,
             backdrop_asked: None,
+            backdrop_checked: None,
             see_through: false,
             native_frame,
             frame_check,
@@ -1908,6 +1922,7 @@ impl RustCord {
     fn reset_session(&mut self) {
         self.rencord.external = Default::default();
         self.store = Store::default();
+        self.chat_cache.take();
         self.registry.clear();
         self.registry_unsaved = None;
         self.registry_asked.clear();
@@ -2001,6 +2016,23 @@ impl RustCord {
                 // which would only be refused too.)
                 self.backend.send(Command::Logout { done: None });
                 self.login_ended("http: Discord refused the session's login");
+            }
+            Event::CachedMessages { channel, list } => {
+                let mut applied = false;
+                if let Some(list) = list {
+                    if let Some(cm) = self.store.messages.get_mut(&channel) {
+                        if !cm.loaded && cm.list.is_empty() {
+                            cm.list = list;
+                            cm.loaded = true;
+                            cm.from_cache = true;
+                            cm.has_more = true;
+                            applied = true;
+                        }
+                    }
+                }
+                if applied && self.scans_here(channel) {
+                    self.ask_loaded_scans(channel);
+                }
             }
             Event::Messages { channel, page, result } => match result {
                 Ok(msgs) => {
@@ -4279,17 +4311,15 @@ impl RustCord {
             return;
         }
         if !cm.loaded || cm.stale {
-            // Show the page you saw last time straight away (from disk) while
-            // the fresh one loads; the fresh page then replaces it.
+            // Show the page you saw last time (read from disk in the
+            // background, never on this thread) while the fresh one loads;
+            // the fresh page then replaces it.
+            cm.loading = true;
             if !cm.loaded && cm.list.is_empty() && !self.demo {
-                if let Some(cached) = self.account.and_then(|a| crate::cache::load_messages(a, channel)) {
-                    cm.list = cached;
-                    cm.loaded = true;
-                    cm.from_cache = true;
-                    cm.has_more = true;
+                if let Some(account) = self.account {
+                    self.backend.send(Command::LoadCachedMessages { account, channel });
                 }
             }
-            cm.loading = true;
             self.backend.send(Command::FetchMessages { channel, page: Page::Latest });
         }
     }
@@ -4475,25 +4505,25 @@ impl RustCord {
             out.voice = Some(voice);
         }
 
+        // The files go in before the plugins look (AnonymiseFileNames renames
+        // them); the message box keeps its own until nothing blocks the message.
+        let from_box = uploads.is_none();
+        out.uploads = match uploads {
+            Some(files) => files,
+            None => self.uploads.get(&channel).map(|list| list.iter().map(crate::features::PendingUpload::to_upload).collect()).unwrap_or_default(),
+        };
         if !self.rencord.before_send(&mut out) {
             self.toast(crate::i18n::tr("A Rencord plugin blocked this message."), false);
             return;
         }
         self.notify_plugin_failure();
+        if from_box {
+            self.uploads.remove(&channel);
+        }
         // (Discord refuses text on a voice message, whatever a plugin added.)
         if out.voice.is_some() {
             out.content.clear();
         }
-        out.uploads = match uploads {
-            Some(files) => files,
-            None => self
-                .uploads
-                .remove(&channel)
-                .unwrap_or_default()
-                .into_iter()
-                .map(crate::features::PendingUpload::into_upload)
-                .collect(),
-        };
         if out.content.trim().is_empty() && out.uploads.is_empty() {
             return;
         }
@@ -4631,11 +4661,19 @@ impl RustCord {
         if m.meta.failed || m.meta.pending || m.meta.deleted || Some(m.author.id) != self.store.me_id() {
             return;
         }
-        self.editing = Some(EditState { channel, msg, text: m.content.clone(), focus: true });
+        let content = m.content.clone();
+        let text = self.mentions_by_name(&content, channel);
+        self.editing = Some(EditState { channel, msg, before: text.clone(), text, rect: None, focus: true });
     }
 
     pub fn save_edit(&mut self) {
         let Some(mut e) = self.editing.take() else { return };
+        if e.text == e.before {
+            return;
+        }
+        let typed = e.text.clone();
+        // Emoji and mentions typed by name, as when sending.
+        e.text = self.resolve_mentions(&self.expand_shortcodes(&typed, e.channel), e.channel);
         let unchanged = self.store.message(e.channel, e.msg).is_some_and(|m| m.content == e.text);
         if unchanged {
             return;
@@ -4648,7 +4686,7 @@ impl RustCord {
             return;
         }
         if let Some(faked) = self.fake_nitro_emojis(&e.text, e.channel) {
-            let typed = std::mem::replace(&mut e.text, faked);
+            e.text = faked;
             if self.fake_nitro_asks(e.channel) {
                 self.fake_nitro_ask = Some(crate::ui::fake_nitro::Ask::Edit { edit: e, typed });
                 return;
@@ -5224,6 +5262,11 @@ impl RustCord {
                 // (Another material: the theme's solid colours lie over its plain colour.)
                 self.apply_theme();
             }
+        } else if self.see_through && self.backdrop_checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            self.backdrop_checked = Some(Instant::now());
+            if crate::backdrop::keep_tint(self.hwnd, asked.1) {
+                log::info!("see-through window: its {} tint was switched off by something else, set again", if asked.1 { "dark" } else { "light" });
+            }
         }
         // Windows' own window buttons would show through RustCord's title
         // bar (see `backdrop::window_menu`), from the frame it turns
@@ -5280,6 +5323,9 @@ impl RustCord {
         self.apply_theme();
     }
 }
+
+/// How long Discord's login page may take before RustCord says that it's slow.
+const LOGIN_PAGE_PATIENCE: Duration = Duration::from_secs(15);
 
 impl RustCord {
     /// Open / move / close the login page, and pick up its token.
@@ -5347,14 +5393,31 @@ impl RustCord {
             self.login.no_runtime = false;
             self.login.open_error = Some(crate::i18n::tr("WebView2, which shows Discord's login page, stopped working.").to_string());
             self.ctx.request_repaint();
+        } else if v.unreachable() {
+            self.retire_login_view();
+            self.login.no_runtime = false;
+            self.login.open_error = Some(crate::i18n::tr("Discord's login page didn't load. Check your internet connection, and that discord.com opens in your browser.").to_string());
+            self.ctx.request_repaint();
         } else {
             v.deliver_answers();
+            // A page that never comes leaves an empty window: say what's going on.
+            match v.empty_for() {
+                None => (self.login.slow, self.login.slow_notice) = (false, false),
+                Some(waited) if waited < LOGIN_PAGE_PATIENCE => self.ctx.request_repaint_after(LOGIN_PAGE_PATIENCE - waited),
+                Some(waited) if !self.login.slow => {
+                    (self.login.slow, self.login.slow_notice) = (true, true);
+                    log::warn!("login page: empty for {} s", waited.as_secs());
+                    self.ctx.request_repaint();
+                }
+                Some(_) => {}
+            }
         }
     }
 
-    fn retire_login_view(&mut self) {
+    pub(crate) fn retire_login_view(&mut self) {
         if let Some(v) = self.login_view.take() {
             v.retire();
+            (self.login.slow, self.login.slow_notice) = (false, false);
             self.retired_login_view = Some((v, Instant::now()));
             // A frame when it is due to go (an idle window draws none).
             self.ctx.request_repaint_after(Duration::from_millis(4100));
@@ -5977,6 +6040,12 @@ impl RustCord {
     }
 }
 
+/// Whether this is a frame's first pass. egui may lay a frame out twice before
+/// it is on screen (`request_discard`), running `update` each time.
+fn first_pass(ctx: &egui::Context) -> bool {
+    ctx.output(|o| o.num_completed_passes) == 0
+}
+
 impl eframe::App for RustCord {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // Minimized or in the tray, the window is a 160 x 28 sliver: lay out
@@ -6055,7 +6124,11 @@ impl eframe::App for RustCord {
                     }
                 }
             }
-        } else if std::mem::take(&mut self.start_minimized) {
+        } else if self.start_minimized && first_pass(ctx) {
+            // (Not in the first frame's second pass: eframe would show the
+            // window again after it, maximized and with RustCord still laid
+            // out for the size it had in the tray.)
+            self.start_minimized = false;
             let to_tray = self.tray_available();
             crate::tray::start_minimized(self.hwnd, to_tray, self.window_place.is_some_and(|p| p.maximized));
             self.window_hidden = to_tray;
@@ -6090,6 +6163,10 @@ impl eframe::App for RustCord {
         let pressed = crate::hotkey::take_toggles();
         if pressed.any() && self.screen == Screen::Main && !self.recording_toggle_key() {
             use crate::hotkey::Toggle;
+            // A shortcut on a key that types (M on its own) is typing while
+            // you write in RustCord.
+            let writing = ctx.wants_keyboard_input() && ctx.input(|i| i.focused);
+            let pressed = pressed.without(|which| writing && self.voice_ui.prefs.toggle_key(which).is_some_and(|(key, mods)| mods == 0 && crate::hotkey::types_text(key)));
             if pressed.has(Toggle::Mute) {
                 self.toggle_self_mute();
             }
@@ -6370,6 +6447,29 @@ pub(crate) fn as_discord_spells(mut emoji: ReactionEmoji) -> ReactionEmoji {
         }
     }
     emoji
+}
+
+#[cfg(test)]
+mod first_pass_tests {
+    use super::first_pass;
+    use eframe::egui;
+
+    /// "Start RustCord minimized" waits for the frame after the first, as eframe
+    /// shows the window in between: the first frame's second pass isn't it.
+    #[test]
+    fn a_frame_laid_out_twice_is_still_the_same_frame() {
+        let ctx = egui::Context::default();
+        let mut passes = Vec::new();
+        for _frame in 0..2 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                if passes.is_empty() {
+                    ctx.request_discard("the chat's height changed");
+                }
+                passes.push(first_pass(ctx));
+            });
+        }
+        assert_eq!(passes, [true, false, true]);
+    }
 }
 
 #[cfg(test)]

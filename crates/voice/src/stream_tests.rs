@@ -152,6 +152,7 @@ async fn exchange() {
             fps: 30,
             cursor: false,
             audio: true,
+            follow: false,
         },
         frames,
         ready: ready.clone(),
@@ -387,7 +388,7 @@ async fn exchange() {
                 let _ = frames_tx.try_send(EncodedFrame { data: encoded.clone(), timestamp, keyframe: true });
                 timestamp += 1800;
                 while let Ok(frame) = playback_rx.try_recv() {
-                    heard |= frame.samples.iter().any(|sample| sample.abs() > 0.01);
+                    heard |= frame.samples.as_flattened().iter().any(|sample| sample.abs() > 0.01);
                 }
                 if heard && sink.latest().is_some() && audio_packets >= 3 {
                     break;
@@ -435,7 +436,7 @@ async fn exchange() {
     // Another source and quality mid-stream: the same connection announces them again, with
     // the same SSRCs, and the capture's frames carry on.
     changes_tx
-        .send(Settings { source: SourceId::Window(2), width: 640, height: 480, fps: 15, cursor: false, audio: false })
+        .send(Settings { source: SourceId::Window(2), width: 640, height: 480, fps: 15, cursor: false, audio: false, follow: false })
         .await
         .unwrap();
     let announcement = loop {
@@ -500,6 +501,7 @@ async fn capture_failure_ends_the_stream_with_its_reason() {
             fps: 30,
             cursor: false,
             audio: false,
+            follow: false,
         },
         frames,
         ready: Arc::new(AtomicBool::new(false)),
