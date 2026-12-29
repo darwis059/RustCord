@@ -4,9 +4,10 @@
 // Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //
-// RustCord changes: screen capture on Windows and Linux (macOS capture removed; other
-// platforms report that sharing is unsupported; Linux capture is in `screen/*_linux.rs`,
-// adapted from a later Serein); cameras on Windows, Linux and, experimentally, macOS;
+// RustCord changes: screen capture on Windows, Linux and macOS (others report that sharing is
+// unsupported; Linux capture is in `screen/*_linux.rs`, adapted from a later Serein; macOS
+// capture is RustCord's own, `screen/capture_macos.rs`); cameras on Windows, Linux and,
+// experimentally, macOS;
 // RustCord's quality presets and Discord-like bitrates; a
 // downscaled (1280 wide), demand-driven preview instead of a full-size one; raw frame
 // buffers recycled between capture and encoder; 5 s keyframe interval; statistics.
@@ -38,15 +39,27 @@ mod camera_dshow;
 #[cfg(target_os = "windows")]
 #[path = "screen/capture_windows.rs"]
 mod capture;
+#[cfg(target_os = "macos")]
+#[path = "screen/capture_macos.rs"]
+mod capture;
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[path = "screen/convert.rs"]
 mod convert;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[path = "screen/device_sound.rs"]
+mod device_sound;
 #[cfg(target_os = "linux")]
 #[path = "screen/gstreamer_linux.rs"]
 mod gstreamer;
 #[cfg(target_os = "windows")]
 #[path = "video_encode_windows.rs"]
 mod hardware;
+#[cfg(target_os = "macos")]
+#[path = "video_encode_macos.rs"]
+mod hardware;
+#[cfg(target_os = "macos")]
+#[path = "screen/kit_macos.rs"]
+mod kit;
 #[cfg(target_os = "linux")]
 #[path = "screen/linux.rs"]
 mod linux;
@@ -58,11 +71,13 @@ mod portal;
 mod pulse;
 
 /// The desktop's own choice of screen or window, approved before going live (Linux's
-/// screen-sharing portal).
+/// screen-sharing portal, macOS' chooser).
+#[cfg(target_os = "macos")]
+pub(crate) use capture::{Pick, lists_sources, window_process};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::Pick;
-/// Only Linux's portal picks outside RustCord.
-#[cfg(not(target_os = "linux"))]
+/// Elsewhere nothing picks outside RustCord.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pick {}
 
@@ -90,8 +105,8 @@ pub(crate) enum SourceId {
     /// RustCord: a webcam (see `screen/camera_windows.rs`, `screen/camera_macos.rs` and
     /// `screen/camera_linux.rs`).
     Camera(u64),
-    /// Linux: the desktop's screen-sharing portal asks which screen or window once the
-    /// share starts, so the picture is sized after that pick ([`Settings::fitted_to`]).
+    /// The desktop asks which screen or window: Linux's screen-sharing portal, whose picture
+    /// is sized after that pick ([`Settings::fitted_to`]), or macOS' chooser.
     Portal,
     /// Every monitor of a native X11 session, captured without a portal.
     X11Desktop,
@@ -135,7 +150,7 @@ pub(crate) fn camera_id(link: &str) -> u64 {
 }
 
 /// One shareable monitor or window as the platform reports it.
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) struct NativeSource {
     pub id: SourceId,
     pub name: String,
@@ -148,6 +163,11 @@ pub(crate) struct Settings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The source's own size: what a camera is opened at.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+    pub native: (u32, u32),
+    /// A Go Live stream, whose sound can be turned on while it runs; not the call's camera.
+    pub share: bool,
     pub cursor: bool,
     /// Share system audio with the screen; call microphone settings are independent.
     pub audio: bool,
@@ -195,6 +215,8 @@ impl Settings {
                 23..=45 => 30,
                 _ => 60,
             },
+            native: (source_width, source_height),
+            share: !matches!(source, SourceId::Camera(_)),
             cursor: true,
             audio,
             follow: false,
@@ -298,9 +320,153 @@ pub(crate) struct RawFrame {
     pub data: Vec<u8>,
 }
 
+/// A captured picture on its way to the encoder.
+#[cfg(target_os = "windows")]
+pub(crate) type Shot = RawFrame;
+#[cfg(target_os = "macos")]
+pub(crate) enum Shot {
+    /// A camera's.
+    Pixels(RawFrame),
+    /// A screen's or window's, where macOS keeps it.
+    Surface(capture::Surface),
+}
+
+/// What the encode loop does with a captured picture.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+trait Picture: Sized {
+    fn size(&self) -> (usize, usize);
+    fn validate(&self) -> Result<(), &'static str>;
+    /// The picture as RGBA in a size from [`preview_size`].
+    fn preview(&self, width: usize, height: usize, out: &mut [u8]) -> Result<(), &'static str>;
+    /// Its memory, to capture the next picture into.
+    fn into_memory(self) -> Option<Vec<u8>>;
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn encode_hardware(
+        &self,
+        encoder: &mut hardware::Encoder,
+        size: (usize, usize),
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), &'static str>;
+    /// `i420` is only reused from one picture to the next.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn encode_software(
+        &self,
+        encoder: &mut openh264::encoder::Encoder,
+        i420: &mut Vec<u8>,
+        size: (usize, usize),
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), &'static str>;
+}
+
+impl Picture for RawFrame {
+    fn size(&self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
+    }
+    fn validate(&self) -> Result<(), &'static str> {
+        validate_frame(self).map(|_| ())
+    }
+    fn preview(&self, width: usize, height: usize, out: &mut [u8]) -> Result<(), &'static str> {
+        downscale_bgra(self, width, height, out)
+    }
+    fn into_memory(self) -> Option<Vec<u8>> {
+        Some(self.data)
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn encode_hardware(
+        &self,
+        encoder: &mut hardware::Encoder,
+        (width, height): (usize, usize),
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), &'static str> {
+        encoder.encode_with(width * height * 3 / 2, force_keyframe, |picture| {
+            convert::bgra_to_yuv420(self, width, height, convert::Chroma::Interleaved, picture)
+        })
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn encode_software(
+        &self,
+        encoder: &mut openh264::encoder::Encoder,
+        i420: &mut Vec<u8>,
+        size: (usize, usize),
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), &'static str> {
+        encode_bgra(encoder, i420, self, size, force_keyframe)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Picture for Shot {
+    fn size(&self) -> (usize, usize) {
+        match self {
+            Self::Pixels(frame) => frame.size(),
+            Self::Surface(surface) => surface.size(),
+        }
+    }
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Pixels(frame) => frame.validate(),
+            // In the size and format that were asked for.
+            Self::Surface(_) => Ok(()),
+        }
+    }
+    fn preview(&self, width: usize, height: usize, out: &mut [u8]) -> Result<(), &'static str> {
+        match self {
+            Self::Pixels(frame) => frame.preview(width, height, out),
+            Self::Surface(surface) => surface.rgba(width, height, out),
+        }
+    }
+    fn into_memory(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Pixels(frame) => frame.into_memory(),
+            Self::Surface(_) => None,
+        }
+    }
+    fn encode_hardware(
+        &self,
+        encoder: &mut hardware::Encoder,
+        size: (usize, usize),
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), &'static str> {
+        match self {
+            Self::Pixels(frame) => frame.encode_hardware(encoder, size, force_keyframe),
+            Self::Surface(surface) => encoder.encode(surface.image(), force_keyframe),
+        }
+    }
+    fn encode_software(
+        &self,
+        encoder: &mut openh264::encoder::Encoder,
+        i420: &mut Vec<u8>,
+        size: (usize, usize),
+        force_keyframe: bool,
+    ) -> Result<(Vec<u8>, bool), &'static str> {
+        match self {
+            Self::Pixels(frame) => frame.encode_software(encoder, i420, size, force_keyframe),
+            Self::Surface(surface) => {
+                surface.read(|planes| encode_nv12(encoder, i420, planes, size, force_keyframe))
+            }
+        }
+    }
+}
+
+/// What a hardware encoder has to deliver.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Clone, Copy)]
+pub(crate) struct HardwareConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bit_rate: u32,
+    /// Largest encoded access unit the transport accepts.
+    pub max_bytes: usize,
+    /// Pictures between periodic keyframes (GOP length).
+    pub keyframe_interval: u32,
+}
+
 pub(crate) struct EncodedFrame {
     pub data: Vec<u8>,
     pub timestamp: u32,
+    /// When `timestamp` was, on this computer's clock.
+    pub captured: std::time::Instant,
     pub keyframe: bool,
 }
 
@@ -329,21 +495,26 @@ pub(crate) struct Video {
 }
 
 /// Monitors first, then windows. On Linux, the desktop's own picker (and on a native X11
-/// session also its monitors).
+/// session also its monitors); on macOS its chooser, where RustCord may not record the screen.
 pub(crate) fn sources() -> Result<Vec<NativeSource>, &'static str> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     return capture::sources();
     #[cfg(target_os = "linux")]
     return Ok(linux::sources());
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    Err("Screen sharing is available on Windows and Linux only")
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    Err(UNSUPPORTED)
 }
 
-/// The other applications playing sound now, by name (Linux; elsewhere empty).
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+const UNSUPPORTED: &str = "Screen sharing is available on Windows, Linux and macOS only";
+
+/// The other applications playing sound now, by name (Linux and Windows; elsewhere empty).
 pub(crate) fn audio_apps() -> Vec<String> {
     #[cfg(target_os = "linux")]
     return audio_linux::playing();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    return capture::playing_apps();
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Vec::new()
 }
 
@@ -364,6 +535,48 @@ pub(crate) fn chosen_audio_apps() -> Option<Vec<String>> {
     None
 }
 
+/// One application's live playback for the MicSoundboard plugin (Linux and Windows). Dropping it
+/// stops the capture.
+pub(crate) struct AppAudioWorker {
+    #[cfg(target_os = "linux")]
+    inner: audio_linux::Worker,
+    #[cfg(target_os = "windows")]
+    _inner: capture::OneApp,
+}
+impl AppAudioWorker {
+    /// Why the capture ended, once it has (and only once).
+    pub(crate) fn result(&mut self) -> Option<Result<(), &'static str>> {
+        #[cfg(target_os = "linux")]
+        return self.inner.result();
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+}
+
+/// Start capturing only the application named `app` (as [`audio_apps`] lists it), streaming
+/// 48 kHz stereo chunks to `send`. Linux and Windows; elsewhere an error.
+pub(crate) fn start_app_audio(
+    app: &str,
+    send: tokio::sync::mpsc::Sender<AudioChunk>,
+    stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+) -> Result<AppAudioWorker, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        audio_linux::available()?;
+        let inner = audio_linux::Worker::start_selected(send, stop, ready, epoch, vec![app.to_string()])?;
+        Ok(AppAudioWorker { inner })
+    }
+    #[cfg(target_os = "windows")]
+    return capture::OneApp::start(app, send, stop, ready, epoch).map(|_inner| AppAudioWorker { _inner });
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (app, send, stop, ready, epoch);
+        Err("Application audio capture is available on Windows and Linux only")
+    }
+}
+
 /// One still of a source, at most `max_width` wide, as RGBA.
 pub(crate) fn thumbnail(id: SourceId, max_width: usize) -> Option<(usize, usize, Vec<u8>)> {
     #[cfg(target_os = "windows")]
@@ -380,29 +593,69 @@ pub(crate) fn thumbnail(id: SourceId, max_width: usize) -> Option<(usize, usize,
         downscale_bgra(&frame, width, height, &mut rgba).ok()?;
         Some((width, height, rgba))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    return capture::thumbnail(id, max_width);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (id, max_width);
         None
     }
 }
 
-/// The source's current native size. A portal pick isn't made yet: its size is the largest
-/// share, which the quality narrows and the pick narrows again ([`Settings::fitted_to`]).
+/// The source's current native size. What Linux's portal picked says it only once it is
+/// captured: its size is the largest share, which the quality narrows and the pick narrows
+/// again ([`Settings::fitted_to`]).
 pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     return capture::source_size(id);
     #[cfg(target_os = "linux")]
     return linux::source_size(id);
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = id;
-        Err("Screen sharing is available on Windows and Linux only")
+        Err(UNSUPPORTED)
     }
 }
 
-/// A new source or quality for a running share (with the desktop's pick when the new source
-/// is Linux's portal), and where its outcome goes.
+/// The size to share a source at, before the quality narrows it. A capture card or camera is
+/// opened no larger than the quality needs (every picture is converted at that size), but not
+/// smaller either while it has a larger one: some cards have a single size.
+pub(crate) fn share_size(
+    id: SourceId,
+    pick: Option<&Pick>,
+    quality: crate::StreamQuality,
+) -> Result<(u32, u32), &'static str> {
+    #[cfg(target_os = "macos")]
+    if let (SourceId::Portal, Some(pick)) = (id, pick) {
+        return Ok(pick.size());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = pick;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let SourceId::Camera(camera) = id {
+        let (want, larger) = device_sizes(quality.max_height);
+        let size = camera::size(camera, want)?;
+        return if size.1 < want.1 && larger != want { camera::size(camera, larger) } else { Ok(size) };
+    }
+    let _ = quality;
+    source_size(id)
+}
+
+/// The size to ask a capture device for at a quality's height (0: as large as it has), and
+/// the one to ask for next when all it has at that is smaller.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+fn device_sizes(max_height: u32) -> ((u32, u32), (u32, u32)) {
+    const LARGEST: (u32, u32) = (MAX_SHARE_WIDTH, MAX_SHARE_HEIGHT);
+    match max_height {
+        0 => (LARGEST, LARGEST),
+        1..=720 => ((1280, 720), (1920, 1080)),
+        721..=1080 => ((1920, 1080), LARGEST),
+        _ => ((2560, 1440), LARGEST),
+    }
+}
+
+/// A new source or quality for a running share (with the desktop's pick when it asks for the
+/// new source), and where its outcome goes.
 type Change = (
     Settings,
     Option<Pick>,
@@ -428,9 +681,7 @@ impl Worker {
         preview_wanted: Arc<AtomicBool>,
         followed: Arc<AtomicU64>,
     ) -> Result<(Self, Video), &'static str> {
-        // macOS: cameras only (experimental), no screens.
-        let supported = cfg!(any(target_os = "windows", target_os = "linux"))
-            || (cfg!(target_os = "macos") && matches!(settings.source, SourceId::Camera(_)));
+        let supported = cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux"));
         if !settings.valid() || !supported {
             return Err("Screen sharing is unavailable for these settings or this platform");
         }
@@ -444,13 +695,13 @@ impl Worker {
         stats.set_size(settings.width as usize, settings.height as usize);
         // A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
         let (send, frames) = tokio::sync::mpsc::channel(3);
-        // A screen share can turn its system audio on later (`change`), so its queue is there
-        // from the start; a camera has none.
-        let (audio_send, audio) = if matches!(settings.source, SourceId::Camera(_)) {
-            (None, None)
-        } else {
+        // A share can turn its sound on later (`change`), so its queue is there from the
+        // start; the call's camera has none.
+        let (audio_send, audio) = if settings.share {
             let (send, receive) = tokio::sync::mpsc::channel(4);
             (Some(send), Some(receive))
+        } else {
+            (None, None)
         };
         let (changes, changed) = std::sync::mpsc::channel();
         let shared = Shared {
@@ -507,8 +758,8 @@ impl Worker {
     /// Share `settings` instead (another source, quality or system audio) without ending the
     /// share: the capture thread stops the old capture first, starts the new one, and goes
     /// back to the old one when that fails. The outcome arrives on the returned channel, which
-    /// closes instead when the share has ended. A Linux portal source needs the desktop's
-    /// `pick` (made beforehand: the share never asks the desktop again while it runs).
+    /// closes instead when the share has ended. A portal source needs the desktop's `pick`
+    /// (made beforehand: the share never asks the desktop again while it runs).
     pub fn change(
         &self,
         settings: Settings,
@@ -542,8 +793,7 @@ impl Drop for Worker {
 )]
 struct Shared {
     settings: Settings,
-    /// Linux: the portal pick to capture.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Linux and macOS: what the desktop's own picker chose.
     pick: Option<Pick>,
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
@@ -563,7 +813,7 @@ fn encode_loop(
     _audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
     _changes: &std::sync::mpsc::Receiver<Change>,
 ) -> Result<(), &'static str> {
-    Err("Screen sharing is available on Windows and Linux only")
+    Err(UNSUPPORTED)
 }
 
 /// Linux captures, scales and (on the GPU where it can) encodes in one GStreamer pipeline.
@@ -580,7 +830,7 @@ fn encode_loop(
 /// One running capture and the queues between it and the encoder.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 struct Capturing {
-    frames: std::sync::mpsc::Receiver<RawFrame>,
+    frames: std::sync::mpsc::Receiver<Shot>,
     recycle: std::sync::mpsc::SyncSender<Vec<u8>>,
     /// Set by the capture when its source closes or fails, and on drop to stop it.
     stopped: Arc<AtomicBool>,
@@ -589,14 +839,28 @@ struct Capturing {
     /// Windows: unfreezes a game whose exclusive fullscreen froze the picture.
     #[cfg(target_os = "windows")]
     fullscreen: Option<capture::Watch>,
+    /// Windows: the mouse pointer, which isn't in the pictures yet.
+    #[cfg(target_os = "windows")]
+    pointer: Option<capture::Pointer>,
+    /// macOS: a picture that waits, newer than those in `frames`.
+    #[cfg(target_os = "macos")]
+    held: capture::Held,
+    /// macOS: the shared window, which can close without the capture ending.
+    #[cfg(target_os = "macos")]
+    window: Option<capture::Window>,
+    /// macOS: someone ended the capture in the menu bar.
+    #[cfg(target_os = "macos")]
+    refused: Arc<AtomicBool>,
     /// Dropping it ends the capture.
     _source: Box<dyn std::any::Any>,
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 impl Capturing {
+    /// `pick`: what the desktop's own picker chose, for a source that came from it.
     fn start(
         settings: Settings,
+        pick: Option<&Pick>,
         shared: &Shared,
         audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
     ) -> Result<Self, &'static str> {
@@ -605,13 +869,19 @@ impl Capturing {
         let stopped = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicBool::new(false));
         #[cfg(target_os = "windows")]
-        let mut fullscreen = None;
+        let _ = pick;
+        #[cfg(target_os = "windows")]
+        let (mut fullscreen, mut pointer) = (None, None);
+        #[cfg(target_os = "macos")]
+        let held: capture::Held = Arc::new(std::sync::Mutex::new(capture::Waiting::new(settings.fps)));
+        #[cfg(target_os = "macos")]
+        let (refused, mut window) = (Arc::default(), None);
         let source: Box<dyn std::any::Any> = match settings.source {
             SourceId::Camera(id) => {
-                let _ = audio;
-                Box::new(camera::Camera::start(
+                let camera = camera::Camera::start(
                     id,
-                    (settings.width, settings.height),
+                    settings.native,
+                    settings.fps,
                     camera::Outputs {
                         frames: frames_send,
                         recycle: recycled,
@@ -619,7 +889,20 @@ impl Capturing {
                         pending: pending.clone(),
                         cancel: shared.stop.clone(),
                     },
-                )?)
+                )?;
+                // A capture card's own sound goes with its picture, where it has any.
+                #[cfg(target_os = "windows")]
+                let camera = {
+                    let sound = audio.filter(|_| settings.audio).and_then(|send| {
+                        device_sound::DeviceSound::start(id, send, shared.ready.clone(), shared.audio_epoch.clone())
+                            .inspect_err(|error| log::info!("go live: sharing the device without sound: {error}"))
+                            .ok()
+                    });
+                    (camera, sound)
+                };
+                #[cfg(not(target_os = "windows"))]
+                let _ = audio;
+                Box::new(camera)
             }
             #[cfg(target_os = "windows")]
             _ => {
@@ -637,12 +920,26 @@ impl Capturing {
                     },
                 )?;
                 fullscreen = capture.take_watch();
+                pointer = capture.take_pointer();
                 Box::new(capture)
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             _ => {
-                let _ = audio;
-                return Err("Screen sharing is available on Windows only");
+                let mut capture = capture::Capture::start(
+                    settings,
+                    pick,
+                    capture::Outputs {
+                        frames: frames_send,
+                        held: held.clone(),
+                        audio: audio.filter(|_| settings.audio),
+                        stop: stopped.clone(),
+                        refused: Arc::clone(&refused),
+                        ready: shared.ready.clone(),
+                        audio_epoch: shared.audio_epoch.clone(),
+                    },
+                )?;
+                window = capture.take_window();
+                Box::new(capture)
             }
         };
         Ok(Self {
@@ -652,8 +949,82 @@ impl Capturing {
             pending,
             #[cfg(target_os = "windows")]
             fullscreen,
+            #[cfg(target_os = "windows")]
+            pointer,
+            #[cfg(target_os = "macos")]
+            held,
+            #[cfg(target_os = "macos")]
+            window,
+            #[cfg(target_os = "macos")]
+            refused,
             _source: source,
         })
+    }
+
+    /// The newest picture, waiting for one.
+    fn next(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<Shot, std::sync::mpsc::RecvTimeoutError> {
+        #[cfg(target_os = "macos")]
+        let wait = capture::lock(&self.held).wait(wait, std::time::Instant::now());
+        let next = self.frames.recv_timeout(wait);
+        #[cfg(target_os = "macos")]
+        {
+            let mut held = capture::lock(&self.held);
+            if let Some(newest) = held.take(next.is_ok(), std::time::Instant::now()) {
+                while self.frames.try_recv().is_ok() {}
+                return Ok(newest);
+            }
+        }
+        next
+    }
+
+    /// Whether the pointer has to be drawn into the pictures.
+    fn draws_pointer(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        return self.pointer.is_some();
+        #[cfg(not(target_os = "windows"))]
+        return false;
+    }
+
+    /// Draws the pointer into a new picture, or moves it on in the one that is still there.
+    /// Whether that made it a different picture.
+    fn point(&mut self, picture: &mut Option<Shot>, fresh: bool) -> bool {
+        #[cfg(target_os = "windows")]
+        if let (Some(pointer), Some(picture)) = (&mut self.pointer, picture) {
+            if fresh {
+                pointer.draw(picture);
+            } else {
+                return pointer.follow(picture);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = picture;
+        fresh
+    }
+
+    /// Whether it has ended by itself: its source closed or failed.
+    fn ended(&mut self) -> bool {
+        let stopped = self.stopped.load(Ordering::Acquire);
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &mut self.window {
+            window.look(stopped);
+            return stopped || window.closed;
+        }
+        stopped
+    }
+
+    /// Whether there are no pictures to expect now: a game picked from RustCord is minimized
+    /// until the switch back to it.
+    fn hidden(&self, source: SourceId) -> bool {
+        #[cfg(target_os = "windows")]
+        return capture::source_minimized(source);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = source;
+            self.window.as_ref().is_some_and(|window| !window.shown)
+        }
     }
 }
 
@@ -665,17 +1036,20 @@ impl Drop for Capturing {
 }
 
 /// Takes a screen or window up again when its capture ends by itself: a game going
-/// fullscreen changes the screen's mode, or closes its window and opens another (#578).
-#[cfg(target_os = "windows")]
+/// fullscreen changes the screen's mode, or closes its window and opens another (#578); macOS
+/// ends captures when its screens change.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct Resume {
+    #[cfg(target_os = "windows")]
     window: Option<capture::Followed>,
     /// Whether a new window of the application may take its place.
+    #[cfg(target_os = "windows")]
     follow: bool,
     /// The latest times it was taken up again.
     times: Vec<std::time::Instant>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl Resume {
     /// How long to look for it, and how often.
     const PATIENCE: std::time::Duration = std::time::Duration::from_secs(6);
@@ -683,6 +1057,7 @@ impl Resume {
     /// A capture that keeps ending is given up after this many in a minute.
     const MOST: usize = 5;
 
+    #[cfg(target_os = "windows")]
     fn new(settings: Settings) -> Self {
         Self {
             window: match settings.source {
@@ -693,10 +1068,28 @@ impl Resume {
             times: Vec::new(),
         }
     }
+    #[cfg(target_os = "macos")]
+    fn new(_: Settings) -> Self {
+        Self { times: Vec::new() }
+    }
 
+    #[cfg(target_os = "windows")]
     fn tick(&mut self) {
         if let Some(window) = &mut self.window {
             window.tick();
+        }
+    }
+
+    /// What to capture now, if it is there.
+    fn source(&self, settings: Settings) -> Option<SourceId> {
+        match settings.source {
+            #[cfg(target_os = "windows")]
+            SourceId::Window(_) => self
+                .window
+                .as_ref()
+                .and_then(|window| window.window(self.follow))
+                .map(SourceId::Window),
+            source => Some(source),
         }
     }
 
@@ -704,11 +1097,11 @@ impl Resume {
     fn again(
         &mut self,
         settings: &mut Settings,
+        pick: Option<&Pick>,
         shared: &Shared,
         audio: &Option<tokio::sync::mpsc::Sender<AudioChunk>>,
         over: impl Fn() -> bool,
     ) -> Result<Option<Capturing>, &'static str> {
-        const ENDED: &str = "The selected screen or window stopped sharing";
         let lost = std::time::Instant::now();
         self.times
             .retain(|at| lost.duration_since(*at) < std::time::Duration::from_secs(60));
@@ -720,22 +1113,15 @@ impl Resume {
             if over() {
                 return Ok(None);
             }
-            let source = match settings.source {
-                SourceId::Window(_) => self
-                    .window
-                    .as_ref()
-                    .and_then(|window| window.window(self.follow))
-                    .map(SourceId::Window),
-                source => Some(source),
-            };
-            if let Some(source) = source {
+            if let Some(source) = self.source(*settings) {
                 let next = Settings { source, ..*settings };
-                if let Ok(capture) = Capturing::start(next, shared, audio.clone()) {
+                if let Ok(capture) = Capturing::start(next, pick, shared, audio.clone()) {
                     log::info!(
                         "Go Live: the capture ended by itself; {} after {} ms",
                         if source == settings.source { "taken up again" } else { "following the application's new window" },
                         lost.elapsed().as_millis()
                     );
+                    #[cfg(target_os = "windows")]
                     if source != settings.source
                         && let SourceId::Window(id) = source
                     {
@@ -752,9 +1138,13 @@ impl Resume {
     }
 }
 
-/// Windows already paces screen pictures before GPU readback. A slow readback followed
-/// by a fast one can deliver two on-time pictures close together. Only cameras and
-/// repeats of the last picture for a keyframe request need pacing here.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const ENDED: &str = "The selected screen or window stopped sharing";
+
+/// Windows already paces screen pictures before GPU readback, and macOS' capture does the
+/// same. A slow readback followed by a fast one can deliver two on-time pictures close
+/// together. Only cameras and repeats of the last picture for a keyframe request need pacing
+/// here.
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 fn encode_due(
     settings: Settings,
@@ -764,16 +1154,50 @@ fn encode_due(
 ) -> bool {
     use std::time::Duration;
     let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
-    if fresh && matches!(settings.source, SourceId::Window(_) | SourceId::Display(_)) {
+    let camera = matches!(settings.source, SourceId::Camera(_));
+    if fresh && !camera {
         *next = now + interval;
     } else {
         if now + Duration::from_millis(2) < *next {
             return false;
         }
-        *next = (*next + interval).max(now + interval / 2);
+        // (A camera's late picture is followed by one that is on time; a repeat by the next
+        // repeat, which would only crowd out the screen's own pictures.)
+        let least = if camera { interval / 2 } else { interval };
+        *next = (*next + interval).max(now + least);
     }
     true
 }
+
+/// When the picture that is already there goes out again, though no new one has come: because
+/// the pointer moved over it, or because the transport was behind when it was new. A screen that
+/// keeps changing brings its next picture, with all of that in it, within about an interval.
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+fn repeat_due(
+    settings: Settings,
+    fresh_at: std::time::Instant,
+    next: std::time::Instant,
+) -> std::time::Instant {
+    let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+    next.max(fresh_at + interval * 3 / 2)
+}
+
+/// How long to wait for a new picture before looking after the one that is there (see
+/// [`repeat_due`]).
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+fn repeat_wait(settings: Settings, due: std::time::Instant, now: std::time::Instant) -> std::time::Duration {
+    use std::time::Duration;
+    let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+    match due.checked_duration_since(now) {
+        Some(left) if left >= Duration::from_millis(1) => left,
+        _ => interval,
+    }
+    .min(IDLE_WAIT)
+}
+
+/// How long to wait for a new picture while nothing else is to be done.
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+const IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Keep the last picture (including its pointer) pending if it arrives inside the
 /// preview interval. A receive timeout can then publish it once if the desktop goes still.
@@ -823,25 +1247,28 @@ fn encode_loop(
     if stop.load(Ordering::Acquire) || send.is_closed() {
         return Ok(());
     }
+    let mut pick = shared.pick.clone();
     // RTP timestamps count from the start of this share, across changes of what it shows.
     let origin = Instant::now();
-    let mut capture = Capturing::start(settings, shared, audio.clone())?;
-    #[cfg(target_os = "windows")]
+    let mut capture = Capturing::start(settings, pick.as_ref(), shared, audio.clone())?;
     let mut resume = Resume::new(settings);
     let mut encoding: Option<ScreenEncoder> = None;
     let mut first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
     let mut next_frame = Instant::now();
-    let mut latest_frame: Option<RawFrame> = None;
+    let mut latest_frame: Option<Shot> = None;
+    let mut fresh_at = Instant::now();
+    // Whether viewers haven't been sent the latest picture as it is now.
+    let mut unsent = false;
     let mut publisher = Publisher::new(preview.clone());
     let mut preview_pacer = PreviewPacer::default();
 
     while !stop.load(Ordering::Acquire) && !send.is_closed() {
         let mut switched = false;
-        if let Ok((next, _, reply)) = changes.try_recv() {
+        if let Ok((next, next_pick, reply)) = changes.try_recv() {
             // The old capture ends before the new one starts: Windows 10 duplicates a screen
             // for one capture at a time.
             drop(capture);
-            let started = Capturing::start(next, shared, audio.clone());
+            let started = Capturing::start(next, next_pick.as_ref(), shared, audio.clone());
             if started.is_ok() {
                 shared.followed.store(0, Ordering::Release);
             }
@@ -849,32 +1276,32 @@ fn encode_loop(
             capture = match started {
                 Ok(started) => {
                     settings = next;
+                    pick = next_pick;
                     started
                 }
                 // What was shared before carries on; if even that fails, the share ends.
-                Err(_) => Capturing::start(settings, shared, audio.clone())?,
+                Err(_) => Capturing::start(settings, pick.as_ref(), shared, audio.clone())?,
             };
             switched = true;
-            #[cfg(target_os = "windows")]
-            {
-                resume = Resume::new(settings);
-            }
-        } else if capture.stopped.load(Ordering::Acquire) {
+            resume = Resume::new(settings);
+        } else if capture.ended() {
             if matches!(settings.source, SourceId::Camera(_)) {
                 return Err("The camera stopped; it may have been unplugged");
             }
-            #[cfg(not(target_os = "windows"))]
-            return Err("The selected screen or window stopped sharing");
-            #[cfg(target_os = "windows")]
+            // Nor does a closed window come back.
+            #[cfg(target_os = "macos")]
+            if capture.refused.load(Ordering::Acquire)
+                || capture.window.as_ref().is_some_and(|window| window.closed)
             {
-                drop(capture);
-                let over = || stop.load(Ordering::Acquire) || send.is_closed();
-                match resume.again(&mut settings, shared, &audio, over)? {
-                    Some(again) => capture = again,
-                    None => return Ok(()),
-                }
-                switched = true;
+                return Err(ENDED);
             }
+            drop(capture);
+            let over = || stop.load(Ordering::Acquire) || send.is_closed();
+            match resume.again(&mut settings, pick.as_ref(), shared, &audio, over)? {
+                Some(again) => capture = again,
+                None => return Ok(()),
+            }
+            switched = true;
         }
         if switched {
             // A new size or rate needs a new encoder, which starts with a keyframe; system
@@ -886,11 +1313,17 @@ fn encode_loop(
             encoding = None;
             keyframe.store(true, Ordering::Release);
             latest_frame = None;
+            unsent = false;
             preview_pacer = PreviewPacer::default();
             first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
             next_frame = Instant::now();
         }
-        let frame = match capture.frames.recv_timeout(Duration::from_millis(100)) {
+        let wait = if latest_frame.is_some() && (unsent || capture.draws_pointer()) {
+            repeat_wait(settings, repeat_due(settings, fresh_at, next_frame), Instant::now())
+        } else {
+            IDLE_WAIT
+        };
+        let frame = match capture.next(wait) {
             Ok(frame) => {
                 capture.pending.store(false, Ordering::Release);
                 Some(frame)
@@ -905,9 +1338,7 @@ fn encode_loop(
             {
                 None
             }
-            // A game picked from RustCord is minimized until the switch back to it.
-            #[cfg(target_os = "windows")]
-            Err(mpsc::RecvTimeoutError::Timeout) if capture::source_minimized(settings.source) => {
+            Err(mpsc::RecvTimeoutError::Timeout) if capture.hidden(settings.source) => {
                 first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
                 None
             }
@@ -929,25 +1360,34 @@ fn encode_loop(
         }
         let now = Instant::now();
         let fresh = frame.is_some();
+        // (A new picture; or the last one, once it is due, with the pointer elsewhere.)
+        let mut changed = fresh;
         if fresh {
             first_frame_deadline = None;
+            fresh_at = now;
+        } else if now + Duration::from_millis(2) >= repeat_due(settings, fresh_at, next_frame) {
+            changed = capture.point(&mut latest_frame, false);
         }
+        unsent |= changed;
         let previous = latest_frame.take();
         let encode = retain_screen_frame(
             &mut latest_frame,
             previous,
             frame,
             ready.load(Ordering::Acquire),
-            keyframe.load(Ordering::Acquire),
+            keyframe.load(Ordering::Acquire) || unsent,
             &capture.recycle,
         )?;
-        if preview_pacer.due(fresh, now, preview_wanted) {
+        if fresh {
+            capture.point(&mut latest_frame, true);
+        }
+        if preview_pacer.due(changed, now, preview_wanted) {
             let frame = latest_frame.as_ref().expect("pending preview frame");
-            let (width, height) =
-                preview_size(frame.width as usize, frame.height as usize, PREVIEW_WIDTH);
+            let (width, height) = frame.size();
+            let (width, height) = preview_size(width, height, PREVIEW_WIDTH);
             let mut result = Ok(());
             publisher.publish(width, height, |out| {
-                result = downscale_bgra(frame, width, height, out);
+                result = frame.preview(width, height, out);
             })?;
             result?;
         }
@@ -966,7 +1406,10 @@ fn encode_loop(
         // Drop before encoding while the transport is behind, so the encoder never references
         // a picture the receiver did not get.
         if send.capacity() == 0 {
-            preview.stats.dropped(1);
+            // (It goes out later, unless a newer one comes before.)
+            if changed {
+                preview.stats.dropped(1);
+            }
             continue;
         }
         let target = bitrate
@@ -982,6 +1425,7 @@ fn encode_loop(
         // Retain one current source snapshot, never encoded media, for a viewer's keyframe
         // request on an unchanged desktop.
         let force_keyframe = keyframe.swap(false, Ordering::AcqRel);
+        unsent = false;
         let (data, is_keyframe) = encoder.encode(
             latest_frame.as_ref().expect("latest screen frame"),
             force_keyframe,
@@ -999,7 +1443,10 @@ fn encode_loop(
         }
         let frame = EncodedFrame {
             data,
-            timestamp: (origin.elapsed().as_micros() * 90 / 1000) as u32,
+            // When the picture was taken, not when its encoding ended: how long that took
+            // differs from picture to picture, and viewers pace them by this.
+            timestamp: (now.duration_since(origin).as_micros() * 90 / 1000) as u32,
+            captured: now,
             keyframe: is_keyframe,
         };
         if send.try_send(frame).is_err() {
@@ -1011,36 +1458,37 @@ fn encode_loop(
 }
 
 /// Keep the newest captured picture (returning the replaced buffer to capture) and decide
-/// whether to encode now: fresh pictures always, the retained one for a keyframe request.
+/// whether to encode now: fresh pictures always, the retained one when it is `wanted` again
+/// (for a keyframe request, or as it changed).
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))] // Windows and macOS capture.
-fn retain_screen_frame(
-    latest: &mut Option<RawFrame>,
-    previous: Option<RawFrame>,
-    frame: Option<RawFrame>,
+fn retain_screen_frame<P: Picture>(
+    latest: &mut Option<P>,
+    previous: Option<P>,
+    frame: Option<P>,
     ready: bool,
-    keyframe: bool,
+    wanted: bool,
     recycle: &std::sync::mpsc::SyncSender<Vec<u8>>,
 ) -> Result<bool, &'static str> {
     let fresh = frame.is_some();
     match frame {
         Some(frame) => {
-            if let Err(error) = validate_frame(&frame) {
+            if let Err(error) = frame.validate() {
                 *latest = previous;
                 return Err(error);
             }
-            if let Some(previous) = previous {
-                let _ = recycle.try_send(previous.data);
+            if let Some(memory) = previous.and_then(Picture::into_memory) {
+                let _ = recycle.try_send(memory);
             }
             *latest = Some(frame);
         }
         None => *latest = previous,
     }
-    Ok(ready && latest.is_some() && (fresh || keyframe))
+    Ok(ready && latest.is_some() && (fresh || wanted))
 }
 
-/// Screen encoder preferring the Media Foundation hardware H.264 encoder and falling back
-/// to OpenH264 when it is unavailable or fails mid-stream.
-#[cfg(target_os = "windows")]
+/// Screen encoder preferring the system's hardware H.264 encoder (Media Foundation,
+/// VideoToolbox) and falling back to OpenH264 when it is unavailable or fails mid-stream.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 struct ScreenEncoder {
     software: Option<openh264::encoder::Encoder>,
     /// Reused I420 picture for OpenH264.
@@ -1052,10 +1500,10 @@ struct ScreenEncoder {
     restart: bool,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 impl ScreenEncoder {
     fn new(settings: Settings, bitrate: u32) -> Result<Self, &'static str> {
-        let config = hardware::Config {
+        let config = HardwareConfig {
             width: settings.width,
             height: settings.height,
             fps: settings.fps,
@@ -1112,7 +1560,7 @@ impl ScreenEncoder {
 
     fn engine(&self) -> Engine {
         if self.hardware.is_some() {
-            Engine::MediaFoundationHardware
+            hardware::ENGINE
         } else {
             Engine::OpenH264
         }
@@ -1120,17 +1568,14 @@ impl ScreenEncoder {
 
     fn encode(
         &mut self,
-        frame: &RawFrame,
+        frame: &impl Picture,
         force_keyframe: bool,
     ) -> Result<(Vec<u8>, bool), &'static str> {
-        let (width, height) = (self.settings.width as usize, self.settings.height as usize);
+        let size = (self.settings.width as usize, self.settings.height as usize);
         let force_keyframe = force_keyframe || self.restart;
         let mut software_force = force_keyframe;
         if let Some(hardware) = self.hardware.as_mut() {
-            let encoded = hardware.encode_with(width * height * 3 / 2, force_keyframe, |picture| {
-                convert::bgra_to_yuv420(frame, width, height, convert::Chroma::Interleaved, picture)
-            });
-            match encoded {
+            match frame.encode_hardware(hardware, size, force_keyframe) {
                 Ok(encoded) => {
                     self.restart = false;
                     return Ok(encoded);
@@ -1148,66 +1593,57 @@ impl ScreenEncoder {
             self.software = Some(encoder(self.settings, self.bitrate)?);
             software_force = true;
         }
-        encode_bgra(
+        frame.encode_software(
             self.software.as_mut().expect("software screen encoder"),
             &mut self.i420,
-            frame,
-            (width, height),
+            size,
             software_force,
         )
     }
 }
 
-/// macOS (cameras only, experimental): OpenH264, without a hardware encoder yet.
-#[cfg(target_os = "macos")]
-struct ScreenEncoder {
-    software: openh264::encoder::Encoder,
-    /// Reused I420 picture.
-    i420: Vec<u8>,
-    settings: Settings,
-    bitrate: u32,
-}
-
-#[cfg(target_os = "macos")]
-impl ScreenEncoder {
-    fn new(settings: Settings, bitrate: u32) -> Result<Self, &'static str> {
-        Ok(Self {
-            software: encoder(settings, bitrate)?,
-            i420: Vec::new(),
-            settings,
-            bitrate,
-        })
+/// Encode an NV12 picture that already has the encoder's size with OpenH264, which wants its
+/// two colour planes apart.
+#[cfg(any(test, target_os = "macos"))]
+fn encode_nv12(
+    encoder: &mut openh264::encoder::Encoder,
+    colours: &mut Vec<u8>,
+    planes: &crate::video_rgba::Planes<'_>,
+    (width, height): (usize, usize),
+    force_keyframe: bool,
+) -> Result<(Vec<u8>, bool), &'static str> {
+    const INVALID: &str = "Invalid screen encoder color planes";
+    planes.validate()?;
+    let crate::video_rgba::Chroma::Interleaved { uv, stride } = planes.chroma else {
+        return Err(INVALID);
+    };
+    let luma = planes.y.get(..planes.y_stride * height).ok_or(INVALID)?;
+    if (planes.width, planes.height) != (width, height)
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+    {
+        return Err(INVALID);
     }
-
-    /// As on Windows without a hardware encoder: a restart (and a keyframe) only for
-    /// large moves.
-    fn set_bitrate(&mut self, bitrate: u32) -> Result<bool, &'static str> {
-        if !software_rate_change(self.bitrate, bitrate) {
-            return Ok(false);
+    colours.resize(width * height / 2, 0);
+    let (u, v) = colours.split_at_mut(width * height / 4);
+    for ((row, u), v) in uv
+        .chunks(stride)
+        .zip(u.chunks_exact_mut(width / 2))
+        .zip(v.chunks_exact_mut(width / 2))
+    {
+        for ((pair, u), v) in row.as_chunks::<2>().0.iter().zip(u).zip(v) {
+            [*u, *v] = *pair;
         }
-        self.software = encoder(self.settings, bitrate)?;
-        self.bitrate = bitrate;
-        Ok(true)
     }
-
-    fn engine(&self) -> Engine {
-        Engine::OpenH264
-    }
-
-    fn encode(
-        &mut self,
-        frame: &RawFrame,
-        force_keyframe: bool,
-    ) -> Result<(Vec<u8>, bool), &'static str> {
-        let size = (self.settings.width as usize, self.settings.height as usize);
-        encode_bgra(
-            &mut self.software,
-            &mut self.i420,
-            frame,
-            size,
-            force_keyframe,
-        )
-    }
+    encode_yuv(
+        encoder,
+        &openh264::formats::YUVSlices::new(
+            (luma, u, v),
+            (width, height),
+            (planes.y_stride, width / 2, width / 2),
+        ),
+        force_keyframe,
+    )
 }
 
 /// Scale `frame` into a reused I420 picture of `width` x `height` and encode it with
@@ -1450,6 +1886,55 @@ mod tests {
         let mut next = start;
         assert!(encode_due(camera, true, start, &mut next));
         assert!(!encode_due(camera, true, start + Duration::from_millis(10), &mut next));
+    }
+
+    /// The pictures sent of a screen, in milliseconds: new ones come at `fresh`, and the pointer
+    /// moves over it all the time.
+    fn sent_while_pointing(fps: u32, fresh: &[u64], until: u64) -> Vec<u64> {
+        use std::time::{Duration, Instant};
+        let settings = Settings::new(SourceId::Window(2), (1920, 1080), quality(720, fps), false).unwrap();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (mut next, mut fresh_at, mut now) = (start, start, 0);
+        let mut coming = fresh.iter().copied().peekable();
+        let mut sent = Vec::new();
+        while now < until {
+            let due = repeat_due(settings, fresh_at, next);
+            let wait = repeat_wait(settings, due, at(now));
+            assert!(wait >= Duration::from_millis(1) && wait <= IDLE_WAIT);
+            let timeout = now + wait.as_micros().div_ceil(1000) as u64;
+            let new = coming.next_if(|ms| *ms <= timeout);
+            now = new.unwrap_or(timeout).max(now);
+            if new.is_some() {
+                fresh_at = at(now);
+            } else if at(now + 2) < repeat_due(settings, fresh_at, next) {
+                continue;
+            }
+            if encode_due(settings, new.is_some(), at(now), &mut next) {
+                sent.push(now);
+            }
+        }
+        sent
+    }
+
+    #[test]
+    fn a_pointer_moves_on_over_a_still_screen() {
+        // One picture, then nothing: the pointer alone is sent at the stream's rate.
+        let sent = sent_while_pointing(30, &[0], 1000);
+        assert_eq!(sent[0], 0);
+        assert!((27..=31).contains(&sent.len()), "{sent:?}");
+        // (After the first it waits half a picture longer.)
+        assert!(sent.windows(2).all(|pair| (33..=52).contains(&(pair[1] - pair[0]))), "{sent:?}");
+        // Fewer, at five a second.
+        let slow = sent_while_pointing(5, &[0], 2000);
+        assert!((9..=11).contains(&slow.len()), "{slow:?}");
+        // A game brings its own pictures: the pointer adds none, even when they are uneven.
+        let game: Vec<u64> = (0..60).map(|i| i * 50 / 3 + [0, 4, 1, 6][i as usize % 4]).collect();
+        assert_eq!(sent_while_pointing(60, &game, 980), game);
+        // It goes on between the pictures of a slow screen, but not faster than the stream.
+        let film: Vec<u64> = (0..25).map(|i| i * 40).collect();
+        let both = sent_while_pointing(60, &film, 1000);
+        assert!((45..=62).contains(&both.len()), "{both:?}");
     }
 
     #[test]
@@ -1709,18 +2194,67 @@ mod tests {
         assert!(i420_to_nv12(&[0; 4], &[0; 2], &[0; 2], &mut [0; 8]).is_err());
     }
 
-    /// The real encoder path (Media Foundation where the GPU offers it, else OpenH264) on a
-    /// synthetic picture: no capture, window or network.
-    #[cfg(target_os = "windows")]
+    /// What OpenH264 makes of a macOS capture whose rows are padded: the same picture as the
+    /// one that went in, colours included.
+    #[test]
+    fn a_padded_nv12_picture_goes_through_openh264() {
+        use crate::video_rgba::{Chroma, Planes};
+        use openh264::formats::YUVSource;
+        let settings =
+            Settings::new(SourceId::Display(1), (640, 360), quality(720, 30), false).unwrap();
+        let (width, height) = (640, 360);
+        let (y_stride, stride) = (width + 64, width + 32);
+        // Orange on the left, blue on the right, and garbage in the padding.
+        let colour = |x: usize| if x < width / 2 { (150, 44, 192) } else { (62, 208, 100) };
+        let mut y = vec![7; y_stride * height];
+        for row in y.chunks_exact_mut(y_stride) {
+            for (x, luma) in row[..width].iter_mut().enumerate() {
+                *luma = colour(x).0;
+            }
+        }
+        let mut uv = vec![250; stride * height / 2];
+        for row in uv.chunks_exact_mut(stride) {
+            for (x, pair) in row[..width].chunks_exact_mut(2).enumerate() {
+                let (_, u, v) = colour(x * 2);
+                pair.copy_from_slice(&[u, v]);
+            }
+        }
+        let planes = |width| Planes {
+            width,
+            height,
+            y: &y,
+            y_stride,
+            chroma: Chroma::Interleaved { uv: &uv, stride },
+        };
+        let mut software = encoder(settings, settings.bit_rate()).unwrap();
+        let mut colours = Vec::new();
+        let (encoded, keyframe) =
+            encode_nv12(&mut software, &mut colours, &planes(width), (width, height), true).unwrap();
+        assert!(keyframe && !encoded.is_empty());
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        let picture = decoder.decode(&encoded).unwrap().unwrap();
+        assert_eq!(picture.dimensions(), (width, height));
+        let (luma, chroma, _) = picture.strides();
+        for (x, row) in [(100, 20), (300, 340), (340, 20), (600, 340)] {
+            let (y, u, v) = colour(x);
+            let near = |seen: u8, sent: u8| seen.abs_diff(sent) <= 5;
+            let at = row / 2 * chroma + x / 2;
+            assert!(near(picture.y()[row * luma + x], y), "luma at {x}, {row}");
+            assert!(near(picture.u()[at], u) && near(picture.v()[at], v), "colour at {x}, {row}");
+        }
+        // Another size than the encoder's.
+        assert!(encode_nv12(&mut software, &mut colours, &planes(638), (width, height), true).is_err());
+    }
+
+    /// The real encoder path (the system's hardware encoder where there is one, else OpenH264)
+    /// on a synthetic picture: no capture, window or network.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn screen_encoder_produces_bounded_h264_keyframes_on_request() {
         let settings =
             Settings::new(SourceId::Display(1), (1920, 1080), quality(720, 30), false).unwrap();
         let mut encoder = ScreenEncoder::new(settings, settings.bit_rate()).unwrap();
-        eprintln!(
-            "Media Foundation hardware encoder: {}",
-            encoder.hardware.is_some()
-        );
+        eprintln!("encoder: {}", encoder.engine().name());
         let mut data = vec![0u8; 1920 * 4 * 1080];
         for (index, pixel) in data.chunks_exact_mut(4).enumerate() {
             pixel.copy_from_slice(&[(index % 251) as u8, (index / 1920 % 255) as u8, 90, 255]);
@@ -1757,8 +2291,8 @@ mod tests {
         assert!(!encoder.encode(&frame, true).unwrap().0.is_empty() || encoder.hardware.is_some());
     }
 
-    /// OpenH264 from a BGRA picture (the fallback on Windows, the only encoder on macOS):
-    /// scaled into the stream's size, a keyframe on request, decodable by viewers.
+    /// OpenH264 from a BGRA picture (the fallback): scaled into the stream's size, a keyframe
+    /// on request, decodable by viewers.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn software_encoder_scales_bgra_into_the_stream_size() {

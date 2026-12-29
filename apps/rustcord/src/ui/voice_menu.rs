@@ -104,6 +104,7 @@ enum Act {
     StopStreaming,
     StreamQuality(voice::StreamQuality),
     StreamAudio,
+    StreamStatistics,
     StreamFullscreen(Id),
     /// Stream Zoom and Fit stream to container: (streamer, zoom, cover).
     StreamView(Id, f32, bool),
@@ -122,6 +123,7 @@ enum Act {
     ServerDeaf(Id, bool),
     Disconnect(Id),
     CopyId(Id),
+    CopyUrl(Id),
     /// Mute a channel for this many seconds (-1: until unmuted), or unmute (None).
     MuteChannel(Id, Option<i64>),
     /// A channel's notification level (3: use the category / server default).
@@ -414,7 +416,7 @@ impl RustCord {
             self.voice_ui.want_devices(ctx);
         }
         let in_call = self.voice.as_ref().is_some_and(|v| v.connected);
-        let level = if in_call && !self.self_mute && !self.self_deaf { voice::call_input_level_db() } else { -100.0 };
+        let level = if in_call && !self.mic_off() { voice::call_input_level_db() } else { -100.0 };
         if in_call && matches!(kind, VoiceMenuKind::Input | VoiceMenuKind::CallMic) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -492,6 +494,7 @@ impl RustCord {
             _ => Vec::new(),
         };
         let live = self.go_live.is_some();
+        let statistics = self.voice_ui.prefs.stream_statistics;
         let own_stream = self.own_stream().filter(|_| kind == VoiceMenuKind::OwnStream);
 
         let (pivot, pos) = match kind {
@@ -505,7 +508,7 @@ impl RustCord {
         let notify_state = match kind {
             VoiceMenuKind::Notify(ch) => {
                 let level = if self.is_thread(ch) { self.thread_level(ch) } else { self.store.channel_notify.get(&ch).copied().unwrap_or(3) };
-                let muted = if self.is_thread(ch) { self.store.thread_muted(ch) } else { self.store.muted_channels.contains(&ch) };
+                let muted = self.store.muted_itself(ch);
                 Some((ch, muted, level))
             }
             _ => None,
@@ -521,10 +524,10 @@ impl RustCord {
             .order(if matches!(kind, VoiceMenuKind::Stream(_)) { Order::Tooltip } else { Order::Foreground })
             .pivot(pivot)
             .fixed_pos(pos)
-            .constrain(true)
+            .constrain_to(ctx.screen_rect().shrink(8.0))
             .sized_off_screen(ctx)
             .show(ctx, |ui| {
-                menu_frame(&t).show(ui, |ui| {
+                super::scroll::menu(ui, menu_frame(&t), |ui| {
                     // Discord's "More Options" is a little wider (its labels are long).
                     let width = if kind == VoiceMenuKind::CallMore { 256.0 } else { MENU_W };
                     ui.set_width(width - 2.0 * PAD);
@@ -594,7 +597,7 @@ impl RustCord {
                                 }
                             }
                             let sliders = Rect::from_min_max(pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right(), ui.cursor().top()));
-                            if ui.rect_contains_pointer(sliders) {
+                            if eframe::pointer_over(ui, sliders) {
                                 clear_sub = true;
                             }
                             separator(ui, &t);
@@ -657,12 +660,15 @@ impl RustCord {
                             if item_row(ui, &t, None, "Stop Watching", false).clicked() {
                                 acts.push(Act::StopWatching(streamer));
                             }
+                            if check_row(ui, &t, "Show stream statistics", statistics).clicked() {
+                                acts.push(Act::StreamStatistics);
+                            }
                             if check_row(ui, &t, "Mute", stream_muted).clicked() {
                                 acts.push(Act::StreamMute(streamer));
                             }
                             separator(ui, &t);
                             let mut v = stream_volume.unwrap_or(100.0);
-                            let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", streamer.0)), "Stream Volume", &mut v, 200.0);
+                            let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", streamer.0)), "Stream Volume", &mut v, f32::from(voice::volume_limit()));
                             if changed || done {
                                 acts.push(Act::StreamVolume(streamer, v, done));
                             }
@@ -700,6 +706,9 @@ impl RustCord {
                             if item_row(ui, &t, Some(crate::golive::SCREEN), "Stop Streaming", true).clicked() {
                                 acts.push(Act::StopStreaming);
                             }
+                            if check_row(ui, &t, "Show stream statistics", statistics).clicked() {
+                                acts.push(Act::StreamStatistics);
+                            }
                             // (Nothing to change until it has started.)
                             let mut on_quality = false;
                             ui.add_enabled_ui(own.up, |ui| {
@@ -716,7 +725,7 @@ impl RustCord {
                                     acts.push(Act::StreamAudio);
                                 }
                             });
-                            if !on_quality && ui.rect_contains_pointer(ui.min_rect()) {
+                            if !on_quality && eframe::pointer_over(ui, ui.min_rect()) {
                                 clear_sub = true;
                             }
                         }
@@ -773,12 +782,12 @@ impl RustCord {
                                 }
                                 separator(ui, &t);
                                 let mut v = vol;
-                                let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_user_vol", uid.0)), "User Volume", &mut v, 200.0);
+                                let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_user_vol", uid.0)), "User Volume", &mut v, f32::from(voice::volume_limit()));
                                 if changed || done {
                                     acts.push(Act::UserVolume(uid, v, done));
                                 }
                                 if let Some(mut v) = stream_volume {
-                                    let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", uid.0)), "Stream Volume", &mut v, 200.0);
+                                    let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", uid.0)), "Stream Volume", &mut v, f32::from(voice::volume_limit()));
                                     if changed || done {
                                         acts.push(Act::StreamVolume(uid, v, done));
                                     }
@@ -845,7 +854,10 @@ impl RustCord {
                             if item_row(ui, &t, Some(icon::ID), "Copy User ID", false).clicked() {
                                 acts.push(Act::CopyId(uid));
                             }
-                            if !on_move_to && ui.rect_contains_pointer(ui.min_rect()) {
+                            if self.rencord.enabled(rencord::plugins::copy_user_urls::ID).is_some() && item_row(ui, &t, Some(icon::LINK), "Copy User URL", false).clicked() {
+                                acts.push(Act::CopyUrl(uid));
+                            }
+                            if !on_move_to && eframe::pointer_over(ui, ui.min_rect()) {
                                 clear_sub = true;
                             }
                         }
@@ -1024,7 +1036,7 @@ impl RustCord {
                 }
                 Act::Invite => {
                     if let Some(c) = call_channel {
-                        self.open_invite(c);
+                        self.open_invite(c, "Voice Channel Call Menu Item");
                     }
                     close = true;
                 }
@@ -1075,6 +1087,10 @@ impl RustCord {
                 }
                 Act::StreamQuality(quality) => self.set_own_stream_quality(quality),
                 Act::StreamAudio => self.toggle_own_stream_audio(),
+                Act::StreamStatistics => {
+                    self.voice_ui.prefs.stream_statistics = !statistics;
+                    self.voice_ui.changed();
+                }
                 Act::UserVolume(uid, v, done) => self.set_user_volume(uid, v, done),
                 Act::StreamVolume(uid, v, done) => self.set_watch_volume(uid, v / 100.0, done),
                 Act::StreamView(uid, zoom, cover) => self.set_watch_view(uid, zoom, cover),
@@ -1142,6 +1158,10 @@ impl RustCord {
                     } else if let Some(g) = place_guild {
                         self.api("voice-mod", reqwest::Method::PATCH, format!("/guilds/{g}/members/{uid}"), Some(serde_json::json!({ "channel_id": null })));
                     }
+                    close = true;
+                }
+                Act::CopyUrl(uid) => {
+                    ctx.copy_text(rencord::plugins::copy_user_urls::profile_url(uid));
                     close = true;
                 }
                 Act::CopyId(uid) => {

@@ -119,7 +119,7 @@ fn whole_word(name: &str, query: &str) -> bool {
 }
 
 /// Discord's weeks start on Sunday in these languages, Monday in the rest.
-fn sunday_first() -> bool {
+pub(super) fn sunday_first() -> bool {
     matches!(crate::i18n::locale(), "en-US" | "hi" | "ja" | "ko" | "pt-BR" | "th")
 }
 
@@ -503,8 +503,15 @@ impl RustCord {
             f64::from(points) * (used / 100.0).max(1.0)
         };
         let here = rules.here;
-        let mut hits: Vec<(f64, String, Entry)> = Vec::new();
+        // Rencord's FavoriteEmojiFirst.
+        let first = self.rencord.enabled(rencord::plugins::more_vencord::FAVORITE_EMOJI_FIRST_ID).and(self.compose.frecency.as_ref()).map(|f| &f.favorite_emoji);
+        let favourite = |key: &str| first.is_some_and(|f| f.iter().any(|k| k == key));
+        let mut hits: Vec<(bool, f64, String, Entry)> = Vec::new();
+        let show_mode = self.rencord.enabled(rencord::plugins::no_server_emojis::ID).map(|p| p.settings.text("shownEmojis"));
         for gid in here.iter().chain(self.store.guild_order.iter().filter(|g| Some(**g) != here)) {
+            if show_mode.as_deref().is_some_and(|mode| !rencord::plugins::no_server_emojis::allows_server(mode, here, *gid)) {
+                continue;
+            }
             let Some(g) = self.store.guilds.get(gid) else { continue };
             let usable = |e: &&discord::model::GuildEmoji| rules.access(*gid, e.animated, e.managed) == crate::features::EmojiAccess::Usable;
             for e in g.guild.emojis.iter().filter(|e| e.available != Some(false) || rules.fake).filter(usable) {
@@ -514,18 +521,19 @@ impl RustCord {
                 }
                 let text = format!("<{}:{name}:{id}>", if e.animated { "a" } else { "" });
                 let entry = Entry::Emoji { name: name.clone(), url: discord::model::emoji_url(id, false, 48), text, unicode: false, from: Some(g.guild.name.clone()) };
-                hits.push((score(name, &id.to_string()), name.clone(), entry));
+                let key = id.to_string();
+                hits.push((favourite(&key), score(name, &key), name.clone(), entry));
             }
         }
         for (emoji, name) in crate::emoji_data::CATEGORIES.iter().flat_map(|(_, items)| items.iter()) {
             if has(name) || crate::emoji::described_by(emoji, &q) {
                 let toned = crate::emoji::in_chosen_tone(emoji);
                 let entry = Entry::Emoji { name: name.to_string(), url: crate::emoji::twemoji_url(&toned), text: toned.to_string(), unicode: true, from: None };
-                hits.push((score(name, name), name.to_string(), entry));
+                hits.push((favourite(name), score(name, name), name.to_string(), entry));
             }
         }
-        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        hits.into_iter().map(|(_, _, e)| e).collect()
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+        hits.into_iter().map(|(.., e)| e).collect()
     }
 
     /// The list for "@query": matching members (names starting with it
@@ -630,6 +638,26 @@ impl RustCord {
             return text.to_string();
         }
         replace_names(text, '@', &self.mention_names(ch))
+    }
+
+    /// What someone picked for a command's text option goes in as (as in the
+    /// message box: [`user_insert`]), with a space after it.
+    pub(super) fn picked_person(&mut self, id: Id, ch: Id) -> Option<String> {
+        let (user, nick) = self.mention_pool(ch).into_iter().find(|(u, _)| u.id == id)?;
+        Some(user_insert(&user, nick.as_deref(), &mut self.compose.picked))
+    }
+
+    /// [`Self::resolve_mentions`] for a command's text: what was picked into it
+    /// (see `CommandOption::named`) comes first, whatever else has the name.
+    pub(super) fn resolve_picked(&self, text: &str, named: &[(char, String, String)], ch: Id) -> String {
+        let mut text = text.to_string();
+        for sigil in ['#', '@'] {
+            let names: Vec<(String, String)> = named.iter().filter(|n| n.0 == sigil).map(|n| (n.1.clone(), n.2.clone())).collect();
+            if !names.is_empty() {
+                text = replace_names(&text, sigil, &names);
+            }
+        }
+        self.resolve_mentions(&text, ch)
     }
 
     /// Where `text`'s "@name" and "#channel" are, as `resolve_mentions`
@@ -826,7 +854,7 @@ impl RustCord {
         if let Some(g) = guild.filter(|_| m.sigil == '@' && !m.query.is_empty()) {
             let key = (g, m.query.clone());
             if self.compose.mention_searched.as_ref() != Some(&key) {
-                self.backend.send(crate::backend::Command::SearchMembers { guild: g, query: m.query.clone() });
+                self.backend.send(crate::backend::Command::SearchMembers { guild: g, query: m.query.clone(), limit: 10 });
                 self.compose.mention_searched = Some(key);
             }
         }
@@ -1006,26 +1034,7 @@ impl RustCord {
                             }
                         }
                         Entry::Sticker(s) => {
-                            // Discord's: the 40 px sticker (playing while
-                            // highlighted), its name and what it matched,
-                            // and its server or pack on the right.
-                            let pic = Rect::from_min_size(pos2(row.left() + 8.0, mid - 20.0), vec2(40.0, 40.0));
-                            let play = i == self.compose.mention_sel && super::sticker_animation() != 2;
-                            super::expression::paint_sticker(ui, pic, s.id, s.format, play, None);
-                            let x = pic.right() + 8.0;
-                            let from = rp.layout_no_wrap(s.from.clone(), small.clone(), t.interactive_normal);
-                            let name_clip = Rect::from_min_max(row.min, pos2((row.right() - 8.0 - from.size().x - 16.0).max(x + 40.0), row.bottom()));
-                            let np = p.with_clip_rect(name_clip);
-                            match &s.similar {
-                                Some(similar) => {
-                                    np.text(pos2(x, mid - 7.0), Align2::LEFT_CENTER, &s.name, FontId::proportional(16.0), t.header_primary);
-                                    np.text(pos2(x, mid + 11.0), Align2::LEFT_CENTER, crate::i18n::trf("Similar to: {queryMatch}", &[("queryMatch", similar)]), small.clone(), t.interactive_normal);
-                                }
-                                None => {
-                                    np.text(pos2(x, mid), Align2::LEFT_CENTER, &s.name, FontId::proportional(16.0), t.header_primary);
-                                }
-                            }
-                            rp.galley(pos2(row.right() - 8.0 - from.size().x, mid - from.size().y / 2.0), from, t.interactive_normal);
+                            super::expression::paint_sticker_hit(ui, &p, &t, row, s, i == self.compose.mention_sel);
                         }
                         _ => {}
                     }

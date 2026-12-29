@@ -40,7 +40,7 @@ const GREEN: [Color32; 3] = [Color32::from_rgb(0x00, 0x86, 0x3a), Color32::from_
 const ONLINE: Color32 = Color32::from_rgb(0x23, 0xa5, 0x5a);
 const OFFLINE: Color32 = Color32::from_rgb(0x80, 0x84, 0x8e);
 
-fn text(ui: &Ui, s: impl Into<String>, font: FontId, color: Color32, wrap: f32) -> Arc<Galley> {
+pub(super) fn text(ui: &Ui, s: impl Into<String>, font: FontId, color: Color32, wrap: f32) -> Arc<Galley> {
     ui.painter().layout(s.into(), font, color, wrap)
 }
 
@@ -105,16 +105,16 @@ fn button_width(ui: &Ui, label: &str) -> f32 {
 }
 
 /// A server's icon (or its initials) in a rounded square.
-fn guild_icon(ui: &Ui, t: &Theme, rect: Rect, guild: Id, icon: Option<&str>, name: &str, rounding: f32) {
+pub(super) fn guild_icon(ui: &Ui, t: &Theme, rect: Rect, guild: Id, icon: Option<&str>, name: &str, rounding: f32) {
     match icon {
         Some(h) => {
             let ext = if h.starts_with("a_") { "gif" } else { "png" };
             let url = format!("https://cdn.discordapp.com/icons/{guild}/{h}.{ext}?size=128");
-            egui::Image::new(super::anim(&url)).rounding(rounding).paint_at(ui, rect);
+            egui::Image::new(super::chat_anim(ui, rect, &url)).rounding(rounding).paint_at(ui, rect);
         }
         None => {
             ui.painter().rect_filled(rect, rounding, t.accent);
-            let g = text(ui, super::acronym(name), FontId::proportional((rect.height() * 0.32).max(12.0)), Color32::WHITE, f32::INFINITY);
+            let g = text(ui, super::acronym(name), FontId::proportional((rect.height() * 0.32).max(rect.height().min(24.0) * 0.5)), Color32::WHITE, f32::INFINITY);
             ui.painter().with_clip_rect(rect).galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
         }
     }
@@ -184,12 +184,19 @@ fn established(guild: Id) -> String {
         .unwrap_or_default()
 }
 
+/// What a join Discord's checks stopped says instead of its "Unknown
+/// Message": the invite is fine, so another one won't help.
+pub(super) fn stopped_join() -> &'static str {
+    crate::i18n::tr("Discord stopped your account from joining. The invite isn't the problem.")
+}
+
 /// What Discord's error card and the window say about a join that failed
 /// (web's `g3`): a title and a line, by error code.
 fn join_error(code: Option<u64>, nitro: bool) -> Option<(String, &'static str)> {
     match code {
         Some(invites::TOO_MANY_USER_GUILDS) => Some((crate::i18n::trf("You are at the {quantity} server limit.", &[("quantity", &if nitro { 200 } else { 100 })]), crate::i18n::tr("You must leave a server first to join."))),
         Some(invites::GUILD_AT_CAPACITY) => Some((crate::i18n::tr("This server is currently full.").to_string(), crate::i18n::tr("Please try again later."))),
+        Some(invites::UNKNOWN_MESSAGE) => Some((crate::i18n::tr("Unable to accept invite").to_string(), stopped_join())),
         _ => None,
     }
 }
@@ -202,7 +209,9 @@ impl RustCord {
     pub fn invites_tick(&mut self, ctx: &egui::Context) {
         let channels = (self.current_channel, self.thread_panel);
         let lists = [channels.0, channels.1].into_iter().flatten().filter_map(|c| self.store.messages.get(&c));
-        self.invites.watch(channels, lists.flat_map(|cm| cm.list.iter()));
+        if let Some(gifts) = self.invites.watch(channels, lists.flat_map(|cm| cm.list.iter())) {
+            self.gifts.here = gifts;
+        }
         let (start, wake) = self.invites.resolver.due(Instant::now(), wall_ms());
         for key in start {
             match invites::lookup_path(&key) {
@@ -364,8 +373,10 @@ impl RustCord {
         }
         let instance = from_card.map(|(m, _)| invites::instance_id(key, m)).or(instance);
         log::info!("invite: joining from {}", if from_card.is_some() { "a card" } else { "the invite window" });
+        if inv.guild.is_some() { self.joining_server(key); }
         self.invites.joining.insert(key.to_string());
         let request = AddServerRequest::Accept { key: key.to_string(), session: self.gateway_session.clone(), instance, context };
+        self.did_risky(super::lock_window::Risky::Join);
         self.backend.send(Command::AddServer { request, captcha: None });
     }
 
@@ -396,6 +407,7 @@ impl RustCord {
                     w.error = Some(match code {
                         Some(invites::TOO_MANY_USER_GUILDS) => crate::i18n::tr("You must leave a server first to join.").to_string(),
                         Some(invites::GUILD_AT_CAPACITY) => crate::i18n::tr("This server is currently full. Please try again later.").to_string(),
+                        Some(invites::UNKNOWN_MESSAGE) => stopped_join().to_string(),
                         _ => crate::i18n::tr("Unable to accept invite").to_string(),
                     });
                 }
@@ -500,7 +512,7 @@ impl RustCord {
         egui::Image::from_texture(egui::load::SizedTexture::new(tex.id(), banner.size())).rounding(top).paint_at(ui, banner);
         if has("DISCOVERABLE") {
             if let Some(url) = p.banner_url() {
-                super::paint_cover(ui, banner, &url, top);
+                super::paint_cover(ui, banner, &super::chat_anim(ui, banner, &url), top);
             }
         }
         // Icon: 64 px in a 70 px frame of the card's colour, over the edge.
@@ -545,7 +557,7 @@ impl RustCord {
         // The button.
         let b = Rect::from_min_size(pos2(x, rect.bottom() - 16.0 - 32.0), vec2(inner, 32.0));
         let busy = self.invites.joining.contains(key);
-        if button(ui, t, b, egui::Id::new(("invite_card_button", m.id, key)), crate::i18n::tr(label), Look::Green, true, busy).clicked() {
+        if button(ui, t, b, ui.id().with(("invite_card_button", m.id, key)), crate::i18n::tr(label), Look::Green, true, busy).clicked() {
             actions.push(if member && !lacks { UiAction::InviteGo(key.to_string()) } else { UiAction::InviteJoin { key: key.to_string(), msg: m.id, channel: m.channel_id } });
         }
     }
@@ -621,7 +633,7 @@ impl RustCord {
             Rect::from_min_size(pos2(rect.right() - 16.0 - bw, row + 8.0), vec2(bw, 40.0))
         };
         let busy = self.invites.joining.contains(key);
-        if button(ui, t, b, egui::Id::new(("invite_card_button", m.id, key)), crate::i18n::tr(label), Look::Green, true, busy).clicked() {
+        if button(ui, t, b, ui.id().with(("invite_card_button", m.id, key)), crate::i18n::tr(label), Look::Green, true, busy).clicked() {
             actions.push(if member { UiAction::InviteGo(key.to_string()) } else { UiAction::InviteJoin { key: key.to_string(), msg: m.id, channel: m.channel_id } });
         }
     }
@@ -663,7 +675,7 @@ impl RustCord {
         let b = Rect::from_min_size(pos2(x, rect.bottom() - 16.0 - 40.0), vec2(w - 32.0, 40.0));
         let (label, look) = if joined { ("Joined", Look::Grey) } else { ("Join Group DM", Look::Green) };
         let busy = self.invites.joining.contains(key);
-        if button(ui, t, b, egui::Id::new(("invite_card_button", m.id, key)), crate::i18n::tr(label), look, true, busy).clicked() {
+        if button(ui, t, b, ui.id().with(("invite_card_button", m.id, key)), crate::i18n::tr(label), look, true, busy).clicked() {
             actions.push(if joined { UiAction::InviteGo(key.to_string()) } else { UiAction::InviteJoin { key: key.to_string(), msg: m.id, channel: m.channel_id } });
         }
     }
@@ -701,7 +713,7 @@ impl RustCord {
         ui.painter().galley(pos2(info_x, row + 30.0), line(ui, crate::streamer::username(u), FontId::proportional(14.0), t.interactive_normal, info_w), t.interactive_normal);
         let b = Rect::from_min_size(pos2(rect.right() - 16.0 - bw, row + 8.0), vec2(bw, 40.0));
         let busy = self.invites.joining.contains(key);
-        if button(ui, t, b, egui::Id::new(("invite_card_button", m.id, key)), crate::i18n::tr(label), look, enabled, busy).clicked() {
+        if button(ui, t, b, ui.id().with(("invite_card_button", m.id, key)), crate::i18n::tr(label), look, enabled, busy).clicked() {
             actions.push(if friends { UiAction::InviteGo(key.to_string()) } else { UiAction::InviteJoin { key: key.to_string(), msg: m.id, channel: m.channel_id } });
         }
     }

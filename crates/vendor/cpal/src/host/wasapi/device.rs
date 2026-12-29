@@ -54,9 +54,18 @@ const PKEY_AUDIOENDPOINT_JACKSUBTYPE: PROPERTYKEY = PROPERTYKEY {
 
 const DEFAULT_FLAGS: u32 = Audio::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
 
+/// How long Windows may take to open the default device when the caller names no limit.
+/// (RustCord: cpal 0.18.2 waits forever.)
+const ACTIVATION_PATIENCE: Duration = Duration::from_secs(5);
+
 /// Wrapper because of that stupid decision to remove `Send` and `Sync` from raw pointers.
 #[derive(Clone)]
-struct IAudioClientWrapper(Audio::IAudioClient);
+struct IAudioClientWrapper {
+    client: Audio::IAudioClient,
+    /// RustCord: opened on the device that was the default one then, which it stays with
+    /// (see `activate_default`).
+    fixed: bool,
+}
 unsafe impl Send for IAudioClientWrapper {}
 unsafe impl Sync for IAudioClientWrapper {}
 
@@ -126,9 +135,10 @@ impl DeviceTrait for Device {
         D: FnMut(&Data, &InputCallbackInfo) + Send + 'static,
         E: FnMut(Error) + Send + 'static,
     {
+        // (RustCord: it listens before the device is opened, so that no change is missed.)
+        let monitor = self.default_device_monitor()?;
         let stream_inner = self.build_input_stream_raw_inner(config, sample_format, timeout)?;
         let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
-        let monitor = self.default_device_monitor()?;
         let stream = Stream::new_input(stream_inner, data_callback, error_callback, monitor)?;
         stream.signal_ready();
         Ok(stream)
@@ -149,9 +159,9 @@ impl DeviceTrait for Device {
         // Keep `playback` monotonic: an underrun can saturate `buffered` to zero, pulling
         // `playback` backward.
         let data_callback = crate::host::monotonic_output_callback(data_callback);
+        let monitor = self.default_device_monitor()?;
         let stream_inner = self.build_output_stream_raw_inner(config, sample_format, timeout)?;
         let error_callback: ErrorCallbackArc = Arc::new(Mutex::new(error_callback));
-        let monitor = self.default_device_monitor()?;
         let stream = Stream::new_output(stream_inner, data_callback, error_callback, monitor)?;
         stream.signal_ready();
         Ok(stream)
@@ -393,19 +403,45 @@ unsafe fn activate_audio_interface_sync(
         None,
         &handler,
     )?;
-    // If a timeout was given use it; otherwise block until Windows calls ActivateCompleted.
-    // `handler` holds the sender and remains live on the stack, so `recv` cannot fail.
-    let result = if let Some(dur) = activation_timeout {
-        rx.recv_timeout(dur).map_err(|_| {
+    // `handler` holds the sender and remains live on the stack, so only the time can run out.
+    let result = rx
+        .recv_timeout(activation_timeout.unwrap_or(ACTIVATION_PATIENCE))
+        .map_err(|_| {
             windows::core::Error::new(
                 ERROR_TIMEOUT.to_hresult(),
                 "timeout waiting for audio interface activation",
             )
-        })?
-    } else {
-        rx.recv().expect("activation channel closed; this is a bug")
-    };
+        })?;
     result?.cast()
+}
+
+/// An audio client for the device that is the default one for `flow`.
+///
+/// RustCord (RustAudio/cpal#1402): where Windows can't open "the default device", the device
+/// that is the default one now is opened itself (`fixed`). That works on every thread, and the
+/// `DefaultDeviceMonitor` ends the stream when another device becomes the default one.
+unsafe fn activate_default(
+    flow: Audio::EDataFlow,
+    interface_class: &GUID,
+    activation_timeout: Option<Duration>,
+) -> windows::core::Result<IAudioClientWrapper> {
+    let path = Com::StringFromIID(interface_class)?;
+    let _guard = ComString(path);
+    let follows = |client| IAudioClientWrapper {
+        client,
+        fixed: false,
+    };
+    activate_audio_interface_sync(path, activation_timeout)
+        .map(follows)
+        .or_else(|err| {
+            current_default_endpoint(flow)
+                .and_then(|device| device.Activate(Com::CLSCTX_ALL, None).ok())
+                .map(|client| IAudioClientWrapper {
+                    client,
+                    fixed: true,
+                })
+                .ok_or(err)
+        })
 }
 
 impl Device {
@@ -568,31 +604,34 @@ impl Device {
             return Ok(lock);
         }
 
-        let audio_client: Audio::IAudioClient = unsafe {
+        let audio_client = unsafe {
             match &self.device {
-                DeviceHandle::DefaultOutput => {
-                    let path = Com::StringFromIID(&Audio::DEVINTERFACE_AUDIO_RENDER)
-                        .map_err(Error::from)?;
-                    let _guard = ComString(path);
-                    activate_audio_interface_sync(path, activation_timeout).map_err(Error::from)?
-                }
-                DeviceHandle::DefaultInput => {
-                    let path = Com::StringFromIID(&Audio::DEVINTERFACE_AUDIO_CAPTURE)
-                        .map_err(Error::from)?;
-                    let _guard = ComString(path);
-                    activate_audio_interface_sync(path, activation_timeout).map_err(Error::from)?
-                }
+                DeviceHandle::DefaultOutput => activate_default(
+                    Audio::eRender,
+                    &Audio::DEVINTERFACE_AUDIO_RENDER,
+                    activation_timeout,
+                )
+                .map_err(Error::from)?,
+                DeviceHandle::DefaultInput => activate_default(
+                    Audio::eCapture,
+                    &Audio::DEVINTERFACE_AUDIO_CAPTURE,
+                    activation_timeout,
+                )
+                .map_err(Error::from)?,
                 DeviceHandle::Specific(device) => {
                     // can fail if the device has been disconnected since we enumerated it, or if
                     // the device doesn't support playback for some reason
-                    device
-                        .Activate(Com::CLSCTX_ALL, None)
-                        .map_err(Error::from)?
+                    IAudioClientWrapper {
+                        client: device
+                            .Activate(Com::CLSCTX_ALL, None)
+                            .map_err(Error::from)?,
+                        fixed: false,
+                    }
                 }
             }
         };
 
-        *lock = Some(IAudioClientWrapper(audio_client));
+        *lock = Some(audio_client);
         Ok(lock)
     }
 
@@ -601,9 +640,14 @@ impl Device {
         &self,
         activation_timeout: Option<Duration>,
     ) -> Result<Audio::IAudioClient, Error> {
+        // RustCord: one kept from an earlier question may be on a device that isn't the default
+        // one any more. (The lock isn't held on to: the next line takes it again.)
+        if let Ok(mut kept) = self.future_audio_client.lock() {
+            kept.take_if(|kept| kept.fixed);
+        }
         let mut lock = self.ensure_future_audio_client(activation_timeout)?;
         // ensure_future_audio_client always sets the Option to Some before returning Ok.
-        Ok(lock.take().unwrap().0)
+        Ok(lock.take().unwrap().client)
     }
 
     // There is no way to query the list of all formats that are supported by the
@@ -626,7 +670,7 @@ impl Device {
             .ensure_future_audio_client(None)
             .context("Failed to get audio client")?;
         // ensure_future_audio_client always sets the Option to Some before returning Ok.
-        let client = &lock.as_ref().unwrap().0;
+        let client = &lock.as_ref().unwrap().client;
 
         unsafe {
             // Retrieve the pointer to the default WAVEFORMATEX.
@@ -759,7 +803,7 @@ impl Device {
             .ensure_future_audio_client(None)
             .context("Failed to get audio client")?;
         // ensure_future_audio_client always sets the Option to Some before returning Ok.
-        let client = &lock.as_ref().unwrap().0;
+        let client = &lock.as_ref().unwrap().client;
 
         unsafe {
             let format_ptr = client
@@ -865,6 +909,15 @@ impl Device {
                         )
                     })?;
                 let share_mode = Audio::AUDCLNT_SHAREMODE_SHARED;
+
+                // (RustCord: a microphone that doesn't have this format itself gives it through
+                // Windows' converter, as speakers do below.)
+                if self.data_flow() == Audio::eCapture
+                    && !is_format_supported(&audio_client, &format_attempt.Format).unwrap_or(true)
+                {
+                    stream_flags |= Audio::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+                        | Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+                }
 
                 // Finally, initializing the audio client
                 audio_client
@@ -1149,8 +1202,9 @@ static ENUMERATOR: OnceLock<Enumerator> = OnceLock::new();
 /// Shared by [`Device::immdevice`] and the stream-side `get_current_default` helper to
 /// avoid duplicating the `GetDefaultAudioEndpoint` call.
 pub(super) fn current_default_endpoint(flow: Audio::EDataFlow) -> Option<Audio::IMMDevice> {
-    // Ensure COM is initialised on this thread — callers include notification callbacks on
-    // threads that may not have called CoInitialize themselves.
+    // Ensure COM is initialised on this thread — callers include the audio threads, which
+    // haven't called CoInitialize themselves. (RustCord: never call this on a thread of
+    // Windows' own pool, see `DeviceNews`.)
     com::com_initialized();
     // SAFETY: `get_enumerator()` is a thread-safe singleton initialised at first use.
     unsafe {

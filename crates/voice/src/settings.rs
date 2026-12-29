@@ -23,8 +23,13 @@ pub struct AudioSettings {
     pub output_device: Option<String>,
     /// Microphone gain, `0.0..=1.0` (Discord's Microphone Volume).
     pub input_volume: f32,
+    /// Manual gain in dB, counted by the meter and send gate.
+    pub microphone_boost: f32,
     /// Playback gain, `0.0..=2.0` (Discord's Speaker Volume).
     pub output_volume: f32,
+    /// Category gains, before the master speaker volume.
+    pub voices: f32,
+    pub streams: f32,
     /// RNNoise noise suppression on the microphone ("Voice Isolation"); off is "Studio":
     /// the microphone as it is.
     pub voice_isolation: bool,
@@ -54,7 +59,10 @@ impl Default for AudioSettings {
             input_device: None,
             output_device: None,
             input_volume: 1.0,
+            microphone_boost: 0.0,
             output_volume: 1.0,
+            voices: 1.0,
+            streams: 1.0,
             voice_isolation: false,
             echo_cancellation: false,
             automatic_gain_control: false,
@@ -73,7 +81,10 @@ static LISTEN: AtomicBool = AtomicBool::new(false);
 static DEVICES: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
 /// Bumped when a chosen device changes, so the worker only reopens on real changes.
 static DEVICE_REVISION: AtomicU64 = AtomicU64::new(0);
+static BOOST_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static INPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static VOICES: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static STREAMS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static ISOLATION: AtomicBool = AtomicBool::new(false);
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
@@ -96,7 +107,11 @@ pub fn set_audio_settings(settings: &AudioSettings) {
             1.0
         }
     };
+    let db = if settings.microphone_boost.is_finite() { settings.microphone_boost.clamp(0.0, 24.0) } else { 0.0 };
+    BOOST_GAIN.store(10.0f32.powf(db / 20.0).to_bits(), Ordering::Release);
     INPUT_GAIN.store(gain(settings.input_volume, 1.0).to_bits(), Ordering::Release);
+    VOICES.store(gain(settings.voices, 1.0).to_bits(), Ordering::Release);
+    STREAMS.store(gain(settings.streams, 1.0).to_bits(), Ordering::Release);
     OUTPUT_GAIN.store(gain(settings.output_volume, 2.0).to_bits(), Ordering::Release);
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
@@ -130,7 +145,10 @@ pub fn audio_settings() -> AudioSettings {
         input_device,
         output_device,
         input_volume: input_gain(),
+        microphone_boost: 20.0 * f32::from_bits(BOOST_GAIN.load(Ordering::Acquire)).log10(),
         output_volume: output_gain(),
+        voices: voices(),
+        streams: streams(),
         voice_isolation: ISOLATION.load(Ordering::Acquire),
         echo_cancellation: ECHO_CANCELLATION.load(Ordering::Acquire),
         automatic_gain_control: GAIN_CONTROL.load(Ordering::Acquire),
@@ -163,8 +181,23 @@ pub fn set_video_hardware_acceleration(on: bool) {
     VIDEO_HARDWARE.store(on, Ordering::Release);
 }
 
-pub(crate) fn video_hardware_acceleration() -> bool {
+/// Whether "Video Hardware Acceleration" is on.
+pub fn video_hardware_acceleration() -> bool {
     VIDEO_HARDWARE.load(Ordering::Acquire)
+}
+
+/// Whether the application takes [`crate::PixelLayout::Nv12`].
+static NV12: AtomicBool = AtomicBool::new(false);
+
+/// Whether the application shows [`crate::PixelLayout::Nv12`] pictures. Decoded ones are then
+/// handed over as they are: turning them into RGBA is most of the work of a watched stream
+/// that is decoded on the GPU, and takes nearly three times the memory. Off unless asked for.
+pub fn set_takes_nv12(takes: bool) {
+    NV12.store(takes, Ordering::Release);
+}
+
+pub(crate) fn takes_nv12() -> bool {
+    NV12.load(Ordering::Acquire)
 }
 
 /// "Fix Frozen Fullscreen Games" (on unless turned off).
@@ -213,6 +246,25 @@ pub fn set_push_to_talk(mode: Option<bool>) {
     PUSH_TO_TALK.store(value, Ordering::Release);
 }
 
+/// How often Push to Mute's shortcut went down or up: odd while it is held. (A count, so
+/// the audio worker also notices a press that came and went between two of its looks.)
+static HELD_MUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Push to Mute: `true` while its shortcut is held. Calls send nothing meanwhile, as
+/// while you are muted; nobody is told, as with Discord's.
+pub fn set_held_mute(held: bool) {
+    let _ = HELD_MUTE.try_update(Ordering::AcqRel, Ordering::Acquire, |turns| (held_at(turns) != held).then_some(turns + 1));
+}
+
+/// Whether the shortcut is held after going down or up `turns` times.
+pub(crate) fn held_at(turns: u64) -> bool {
+    turns % 2 == 1
+}
+
+pub(crate) fn held_mute_turns() -> u64 {
+    HELD_MUTE.load(Ordering::Acquire)
+}
+
 /// The call's send threshold: the input sensitivity, or with Push to Talk a level
 /// nothing reaches (key up) or everything does (key held).
 pub(crate) fn call_threshold_db() -> i16 {
@@ -239,6 +291,12 @@ pub(crate) fn listen_to_mic() -> bool {
 
 pub(crate) fn input_gain() -> f32 {
     f32::from_bits(INPUT_GAIN.load(Ordering::Acquire))
+}
+pub(crate) fn voices() -> f32 {
+    f32::from_bits(VOICES.load(Ordering::Acquire))
+}
+pub(crate) fn streams() -> f32 {
+    f32::from_bits(STREAMS.load(Ordering::Acquire))
 }
 pub(crate) fn output_gain() -> f32 {
     f32::from_bits(OUTPUT_GAIN.load(Ordering::Acquire))
@@ -348,6 +406,12 @@ impl Processing {
             self.transient = 0;
         }
         scale(frame, input_gain());
+        let boost = f32::from_bits(BOOST_GAIN.load(Ordering::Acquire));
+        if boost > 1.0 {
+            for sample in frame {
+                *sample = crate::limiter::soft(*sample * boost);
+            }
+        }
         raised
     }
 
@@ -521,13 +585,20 @@ impl MicTest {
         self.failure.get().is_none() && self.audio.running()
     }
     /// Why the test cannot hear anything, if it cannot.
-    pub fn error(&self) -> Option<&'static str> {
-        self.failure.get().copied().or_else(|| {
-            self.audio
-                .microphone_missing()
-                .then_some("No microphone is available")
-        })
+    pub fn problem(&self) -> Option<MicTestProblem> {
+        if self.failure.get().is_some() {
+            return Some(MicTestProblem::Speakers);
+        }
+        self.audio.microphone_problem().map(MicTestProblem::Microphone)
     }
+}
+
+/// What stops a [`MicTest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicTestProblem {
+    /// The speakers to play your voice on didn't open.
+    Speakers,
+    Microphone(crate::MicrophoneProblem),
 }
 
 /// The preferences are process-wide: tests that change them take turns.
@@ -542,6 +613,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manual_boost_counts_for_the_gate_and_limits_peaks() {
+        let _serial = test_serial();
+        let mut processing = Processing::default();
+        let mut frame = [0.01; 960];
+        let before = crate::activity::level_db(&frame);
+        set_audio_settings(&AudioSettings {
+            microphone_boost: 12.0, automatic_gain_control: false, echo_cancellation: false,
+            voice_isolation: false, ..Default::default()
+        });
+        assert_eq!(processing.apply(&mut frame), 0.0);
+        assert!((crate::activity::level_db(&frame) - before - 12.0).abs() < 0.01);
+        frame.fill(-0.9);
+        processing.apply(&mut frame);
+        assert!(frame.iter().all(|s| *s > -1.0 && *s < -0.9));
+        set_audio_settings(&AudioSettings::default());
+    }
+
+    #[test]
     fn preferences_round_trip_and_clamp() {
         let _serial = test_serial();
         let before = device_revision();
@@ -549,7 +638,10 @@ mod tests {
             input_device: Some("wasapi:mic".into()),
             output_device: None,
             input_volume: 3.0,
+            microphone_boost: 32.0,
             output_volume: f32::NAN,
+            voices: 0.75,
+            streams: -1.0,
             voice_isolation: true,
             echo_cancellation: true,
             automatic_gain_control: true,
@@ -559,6 +651,8 @@ mod tests {
             stream_attenuation: 7.0,
         });
         let now = audio_settings();
+        assert!((now.microphone_boost - 24.0).abs() < 0.001);
+        assert_eq!((now.voices, now.streams), (0.75, 0.0));
         assert!(now.listen_to_mic && now.echo_cancellation);
         assert_eq!(now.input_sensitivity_db, -80.0);
         assert_eq!(now.input_device.as_deref(), Some("wasapi:mic"));

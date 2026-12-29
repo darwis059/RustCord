@@ -22,6 +22,8 @@ pub(crate) enum Engine {
     Nvenc = 4,
     /// Linux Go Live on an Intel or AMD GPU (GStreamer's VA-API encoders).
     VaApi = 5,
+    /// A Mac's video hardware.
+    VideoToolbox = 6,
 }
 impl Engine {
     pub fn name(self) -> &'static str {
@@ -32,6 +34,7 @@ impl Engine {
             Self::OpenH264 => "OpenH264",
             Self::Nvenc => "NVENC (hardware)",
             Self::VaApi => "VA-API (hardware)",
+            Self::VideoToolbox => "VideoToolbox (hardware)",
         }
     }
     fn from_u8(value: u8) -> Self {
@@ -41,6 +44,7 @@ impl Engine {
             3 => Self::OpenH264,
             4 => Self::Nvenc,
             5 => Self::VaApi,
+            6 => Self::VideoToolbox,
             _ => Self::Unknown,
         }
     }
@@ -77,6 +81,7 @@ pub(crate) struct Counters {
     frames: AtomicU64,
     bytes: AtomicU64,
     dropped: AtomicU64,
+    late: AtomicU64,
     keyframe_requests: AtomicU64,
     rates: Mutex<Rates>,
 }
@@ -108,6 +113,9 @@ impl Counters {
             self.dropped.fetch_add(count, Ordering::Relaxed);
         }
     }
+    pub fn late(&self, count: u64) {
+        self.late.fetch_add(count, Ordering::Relaxed);
+    }
     pub fn keyframe_request(&self) {
         self.keyframe_requests.fetch_add(1, Ordering::Relaxed);
     }
@@ -138,6 +146,7 @@ impl Counters {
             bitrate_kbps: kbps,
             engine: self.engine().name(),
             dropped: self.dropped.load(Ordering::Relaxed),
+            late: self.late.load(Ordering::Relaxed),
             keyframe_requests: self.keyframe_requests.load(Ordering::Relaxed),
         }
     }
