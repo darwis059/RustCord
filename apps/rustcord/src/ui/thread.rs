@@ -336,8 +336,7 @@ impl RustCord {
                         ui.label(bold(tr(text)).size(14.0).color(t.header_primary));
                     };
                     field(ui, if post { "Post Title" } else { "Thread Name" });
-                    let name =
-                        super::emoji_field(ui, &mut draft.name, false, |e| e.id(egui::Id::new(("thread_name", id))).desired_width(f32::INFINITY).char_limit(100).margin(vec2(8.0, 6.0)));
+                    let name = ui.add(egui::TextEdit::singleline(&mut draft.name).id(egui::Id::new(("thread_name", id))).desired_width(f32::INFINITY).char_limit(100).margin(vec2(8.0, 6.0)));
                     if std::mem::take(focus) {
                         name.request_focus();
                     }

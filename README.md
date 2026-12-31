@@ -29,7 +29,7 @@ No Electron, no browser engine: one small program that looks and feels like Disc
 
 <sub>Donations fund RustCord's development. <a href="https://rustcord.app/donate">See the goal and who has donated.</a></sub>
 
-<img src="docs/screenshots/chat.png" width="900" alt="RustCord showing a server's chat, channel list and member list">
+<img src="docs/screenshots/chat.webp" width="900" alt="RustCord in Discord's Dark theme: a server's chat with a picture and reactions, the channels and a voice call on the left, the members on the right">
 
 </div>
 
@@ -291,20 +291,24 @@ xattr -dr com.apple.quarantine /Applications/RustCord.app
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/themes.png" alt="The same chat in four Nitro colour themes"><br><sub><b>Every Nitro colour theme</b>: Chroma Glow, Neon Nights, Hexagon, Sunset and more</sub></td>
-    <td width="50%"><img src="docs/screenshots/process-viewer.png" alt="The Process Viewer"><br><sub><b>Process Viewer:</b> see exactly what RustCord uses</sub></td>
+    <td width="50%" valign="top"><img src="docs/screenshots/voice.webp" alt="A call in the Neon Nights theme: a friend's game stream on the stage and everyone in the call below it"><br><sub><b>Voice, video and Go Live:</b> watch your friends' streams, or share your own screen at up to 60 fps</sub></td>
+    <td width="50%" valign="top"><img src="docs/screenshots/overlay.webp" alt="A game with RustCord's overlay on it: who is in the call and who is talking, and a message from a friend"><br><sub><b>Game overlay:</b> the call, chat and notifications over your game, nothing added to the game</sub></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/emoji-picker.png" alt="The emoji picker"><br><sub><b>Emoji, GIF and sticker pickers</b> with search and favourites</sub></td>
-    <td>
-      <img src="docs/screenshots/profile.png" width="48%" alt="A profile card">
-      <img src="docs/screenshots/message-menu.png" width="40%" alt="The message menu"><br>
-      <sub><b>Profile cards and message menus</b> laid out like Discord's</sub>
-    </td>
+    <td width="50%" valign="top"><img src="docs/screenshots/deleted.webp" alt="A chat in the Sunset theme: a deleted message, still readable in red, and an edited one with its old text above the new"><br><sub><b>Rencord plugins:</b> MessageLogger keeps deleted and edited messages readable, one of more than 90 plugins</sub></td>
+    <td width="50%" valign="top"><img src="docs/screenshots/own-theme.webp" alt="A server's chat in a theme made of teal, blue and pink, with the colour themes from RustCord's settings in front of it"><br><sub><b>Your own theme:</b> every Nitro theme, or one from up to five colours of your own</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/macos.webp" alt="A server's chat in the macOS look: a see-through window, and a server icon that grows under the pointer like in the Dock"><br><sub><b>Another look:</b> the macOS look, with a see-through window and a Dock for your servers</sub></td>
+    <td width="50%" valign="top"><img src="docs/screenshots/music.webp" alt="A direct message in the Forest theme: the friend's profile with the game they are playing on the right, the Spotify controller at the bottom left"><br><sub><b>Music and games:</b> a Spotify controller, Listen Along, and what your friends are playing</sub></td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><img src="docs/screenshots/poll.webp" alt="A server's chat in the Strawberry Lemonade theme: a poll with four answers and their votes, and a message that mentions you"><br><sub><b>All of chat:</b> polls, bots with their buttons, threads, forums, slash commands</sub></td>
+    <td width="50%" valign="top"><img src="docs/screenshots/language.webp" alt="RustCord in Japanese in the Midnight Blurple theme, with the list of languages and their flags in front"><br><sub><b>Your language:</b> menus and settings in all 32 of Discord's languages</sub></td>
   </tr>
 </table>
 
-<sub>Screenshots are from demo mode (`--demo`), which runs with simulated servers and no account.</sub>
+<sub>Screenshots of RustCord itself, with an invented community and no account ([credits](docs/screenshots/CREDITS.md)).</sub>
 
 <a id="benchmarks"></a>
 ## 📊 Benchmarks
@@ -656,6 +660,8 @@ Still stuck? [Report it](https://github.com/VRonGitHub/RustCord/issues/new?templ
   stickers move only while you point at them); Battery Saver does so while a laptop runs on its
   battery. The Process Viewer shows what RustCord uses of the memory, the processor and the
   graphics card
+- RAM Leaderboard (Settings → RAM Leaderboard): who runs RustCord with the least memory, the first
+  three in gold, silver and bronze, from 10 MB on or with any number. You're only on it if you join
 - Settings backed up to a file, without logins or keys, and restored from it (Settings → System)
 - Safe Mode: hold Shift while RustCord starts (or start it with `--safe-mode`) to leave out
   plugins, themes and see-through windows once, when something isn't working
@@ -843,7 +849,9 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   its own connection, so the session token goes straight to RustCord and never to the page.
   RustCord keeps it in Windows Credential Manager, your Linux desktop's keyring or the macOS
   Keychain, and only ever sends it to discord.com.
-- **No telemetry:** RustCord sends none and doesn't call Discord's tracking endpoints.
+- **No telemetry:** RustCord sends none and doesn't call Discord's tracking endpoints. The one
+  number it can send, your average memory use for the RAM leaderboard, only goes out if you join
+  that.
 - **Blending in:** it presents itself to Discord as Discord's own web client, and paces its
   requests like it, because clients that stand out risk being flagged by Discord's anti-spam.
   That includes your PC's language and time zone, which Discord's login page sends anyway: a
@@ -853,7 +861,8 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   are kept in `%LOCALAPPDATA%\RustCord`, encrypted for your Windows account, and deleted when
   you log out. On Linux they're in `~/.cache/rustcord`, on macOS in
   `~/Library/Caches/dev.RustCord.RustCord`, in a folder only your user can open, but not
-  encrypted there yet.
+  encrypted there yet. The two cookies Discord knows your device by are kept in the same place,
+  as a browser would, until you reset or uninstall RustCord.
 
 <details>
 <summary><b>Everything RustCord connects to</b></summary>
@@ -898,6 +907,14 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   your user ID, which is what the RustCord badge is made from, and asks about the profiles you
   open in the same form. The registry stores no IDs, but anyone who already knows an ID can ask
   whether that person uses RustCord and when they were last seen.
+- rustcord.app, for the RAM leaderboard (Settings → RAM Leaderboard), **only when you open that
+  page**, which reads the list, and **only if you join it** beyond that. Joining authorises
+  RustCord's Discord application (scope `identify`, nothing more), so your name and picture come
+  from Discord. RustCord then sends its average memory use at most every six hours, with a random
+  secret and nothing else. The site keeps your user ID, name, picture's hash, system, average and
+  when it came, and shows them to everybody. **Leave** deletes them at once. What comes
+  back is checked in RustCord before it's shown: names are plain text, pictures only load from
+  Discord's own server, and nothing in it is a link ([how that works](apps/rustcord/src/ram_board.rs)).
 - GitHub (api.github.com and its release downloads), for automatic updates: an installed
   RustCord (from the Windows installer, Linux's `install.sh`, or in Applications on a Mac) asks
   for the latest release (with Get beta updates on, the list of releases, betas included) a
@@ -911,8 +928,9 @@ hover bar with `hover_bar`), `start` and `stop`. Settings are declared with
   your account; Cloudflare, which hosts the site, sees your IP address, as any web host does.
   The file can also hold a short message from the RustCord team, such as news of an outage, shown
   in an orange bar at the top (**Show RustCord team messages** in Settings → About turns that off).
-  It is plain text without links, and RustCord shows it only with the signature of a key that
-  isn't on GitHub or the website ([how that works](apps/rustcord/src/team_message.rs)).
+  It is plain text without links; at most it has a button to a Discord server, which asks before
+  you join. RustCord shows it only with the signature of a key that isn't on GitHub or the website
+  ([how that works](apps/rustcord/src/team_message.rs)).
 - Mozilla's download server (firefox-settings-attachments.cdn.mozilla.net), **only if you turn on**
   the Translate plugin, the first time you translate from or into a language: it downloads that
   language's Firefox Translations model (and, once, Firefox's 0.9 MB language identification
@@ -969,7 +987,7 @@ rustcord-uninstall.exe /S [--delete-data]
 | `crates/rencord` | Plugin API, built-in plugins and the theme translator |
 | `crates/nowplaying`, `crates/nowplaying-mac-helper` | What plays in other apps, for the SoundCloud status; the helper is what reads it on macOS |
 | `crates/egui-d3d11` | Draws the windows with Direct3D 11 on Windows (Linux and macOS draw them with OpenGL) |
-| `crates/vendor` | egui with its window loop, renderer and text engine, patched so text looks as it does in Chrome and a frame that changes nothing isn't drawn, and cpal (microphone and speakers) with fixes for virtual microphones and unplugged devices |
+| `crates/vendor` | egui with its window loop, renderer and text engine, patched so text looks as it does in Chrome and a frame that changes nothing isn't drawn, and cpal (microphone and speakers) with fixes for virtual microphones and unplugged devices, and PulseAudio on Linux |
 | `server` | The optional registry behind the RustCord badge (a Cloudflare Worker) |
 | `website` | [rustcord.app](https://rustcord.app), which deploys itself with every release |
 
@@ -996,7 +1014,14 @@ a server, in some reports just after Discord had asked for a captcha.
 1. Look for an email from Discord, in the spam folder too.
 2. Set a new password with the button in that email.
 3. Log in to Discord's own app or [discord.com](https://discord.com/login) first, and don't keep
-   trying in RustCord: repeated logins make it worse.
+   trying in RustCord: repeated logins make it worse. If the account is suspended for a time,
+   stay out of RustCord until that is over.
+4. To help find the cause, [open an issue](https://github.com/VRonGitHub/RustCord/issues) with
+   your version, your system, what you did just before, and the files `rustcord.log` and
+   `rustcord-previous.log`. On Windows they're in `%APPDATA%\RustCord\RustCord\config`, on Linux in
+   `~/.config/rustcord` and on macOS in `~/Library/Application Support/dev.RustCord.RustCord`.
+   Copy them before RustCord starts again, as it keeps only the last two runs. They never
+   contain your token, but can name servers, channels and people.
 
 That usually ends it. If it doesn't, only [Discord's support](https://dis.gd/contact) can help.
 RustCord can't see or change what Discord decides about an account. For friend requests and

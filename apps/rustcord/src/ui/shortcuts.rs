@@ -580,15 +580,17 @@ const COMBOS_DIM: &str = "keyboard_combos_dim";
 /// Whether a dialog other than Keyboard Combos is up. Every RustCord dialog
 /// dims the whole window with a layer of its own, so its covering layer
 /// (as of the last frame) is enough: no list of dialogs to keep up to date.
+/// The server and channel settings, which leave the title bar free, count too.
 pub(super) fn other_dialog_up(ctx: &egui::Context) -> bool {
     let screen = ctx.screen_rect().shrink(1.0);
     let combos_dim = egui::Id::new(COMBOS_DIM);
+    let settings = egui::Id::new(super::server_settings::LAYER);
     ctx.memory(|m| {
         m.layer_ids().any(|l| {
             matches!(l.order, Order::Foreground | Order::Tooltip)
                 && l.id != combos_dim
                 && m.areas().visible_last_frame(&l)
-                && m.area_rect(l.id).is_some_and(|r| r.contains_rect(screen))
+                && (l.id == settings || m.area_rect(l.id).is_some_and(|r| r.contains_rect(screen)))
         })
     })
 }
@@ -871,7 +873,7 @@ impl RustCord {
         if self.settings_open && crate::keybinds::recording(ctx).is_some() {
             return;
         }
-        let signed_in = self.screen == Screen::Main && self.captcha.is_none();
+        let signed_in = self.screen == Screen::Main && !self.checks.is_up() && !self.account_held();
         let combos = self.shortcuts_open;
         let keybinds = &self.prefs.keybinds;
         // (A Custom Keybind answers in any app, this window too.)

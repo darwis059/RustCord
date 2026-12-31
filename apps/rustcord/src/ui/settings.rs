@@ -16,6 +16,7 @@ use crate::app::{RustCord, SettingsTab};
 use crate::dates::Clock;
 use crate::hibernate::GameMode;
 use crate::style::{bold_font, icon, icon_font, overlay, Theme};
+use crate::voice_call::InputProfile;
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, CollapsingHeader, Color32, FontId, Frame, Grid, Key, Layout, Margin, Order, Rect, RichText,
     Sense, Slider, Stroke, TextEdit, Ui,
@@ -219,23 +220,6 @@ pub(super) fn heading(ui: &mut Ui, t: &Theme, text: &str) {
     let text = crate::i18n::tr(text);
     ui.label(RichText::new(text).font(crate::style::medium(24.0)).color(t.header_primary));
     ui.add_space(16.0);
-}
-
-/// The answer to a "verify it's you" step as Discord checks it. Authenticator
-/// apps show codes in groups ("123 456") and backup codes are often copied with
-/// a dash, so spaces and dashes are dropped from both; a password is sent as typed.
-pub(crate) fn mfa_answer(kind: &str, typed: &str) -> String {
-    match kind {
-        "totp" | "backup" => typed.chars().filter(|c| !c.is_whitespace() && *c != '-').collect(),
-        _ => typed.to_string(),
-    }
-}
-
-#[test]
-fn mfa_codes_drop_grouping_but_passwords_do_not() {
-    assert_eq!(mfa_answer("totp", " 123 456 "), "123456");
-    assert_eq!(mfa_answer("backup", "abcd-1234"), "abcd1234");
-    assert_eq!(mfa_answer("password", " pass word "), " pass word ");
 }
 
 /// A group label inside a section (Discord: 16 px semibold, e.g. "Default Themes").
@@ -710,6 +694,7 @@ const NAV: &[(&str, &[Page])] = &[
             page(SettingsTab::Plugins, "Rencord Plugins", icon::PLUGIN, &[]),
             page(SettingsTab::Themes, "Themes", "appearance", &[]),
             page(SettingsTab::ProcessViewer, "Process Viewer", "developer", &[]),
+            page(SettingsTab::RamBoard, "RAM Leaderboard", "trophy", &[]),
             // (Listed only where they can be sent from.)
             page(SettingsTab::TeamMessages, "Team Messages", icon::ANNOUNCEMENT, &[]),
             page(SettingsTab::Experimental, "Experimental", "experimental", &[]),
@@ -1320,6 +1305,7 @@ impl RustCord {
                             SettingsTab::Connections => self.connections_tab(ui, &t),
                             SettingsTab::Developer => self.developer_tab(ui, &t),
                             SettingsTab::ProcessViewer => self.process_viewer_tab(ui, &t),
+                            SettingsTab::RamBoard => self.ram_board_tab(ui, &t),
                             SettingsTab::TeamMessages => self.team_messages_tab(ui, &t),
                             SettingsTab::Experimental => self.experimental_tab(ui, &t),
                             SettingsTab::Plugins => self.plugins_tab(ui, &t),
@@ -1343,20 +1329,26 @@ impl RustCord {
         if self.settings_tab != SettingsTab::Nitro {
             self.let_go_of_nitro_pictures(ctx);
         }
-        if self.asks_log_out {
-            let answer = super::button::Alert::new("log_out", crate::i18n::tr("Log Out"), super::button::Button::critical("Log Out"))
-                .subtitle(crate::i18n::tr("Are you sure you want to logout?"))
-                .order(Order::Tooltip)
-                .show(ctx, &t, |_| {});
-            self.asks_log_out = !(answer.confirm || answer.cancel);
-            if answer.confirm {
-                close = true;
-                self.logout();
-            }
-        }
+        close |= self.log_out_ui(ctx);
         if close {
             self.close_settings(ctx);
         }
+    }
+
+    /// "Are you sure you want to logout?" while it's asked. True: logged out.
+    pub(super) fn log_out_ui(&mut self, ctx: &egui::Context) -> bool {
+        if !self.asks_log_out {
+            return false;
+        }
+        let answer = super::button::Alert::new("log_out", crate::i18n::tr("Log Out"), super::button::Button::critical("Log Out"))
+            .subtitle(crate::i18n::tr("Are you sure you want to logout?"))
+            .order(Order::Tooltip)
+            .show(ctx, &self.theme, |_| {});
+        self.asks_log_out = !(answer.confirm || answer.cancel);
+        if answer.confirm {
+            self.logout();
+        }
+        answer.confirm
     }
 
     pub(crate) fn close_settings(&mut self, ctx: &egui::Context) {
@@ -1366,7 +1358,6 @@ impl RustCord {
         self.let_go_of_nitro_pictures(ctx);
         ctx.data_mut(|d| {
             d.remove::<String>(egui::Id::new("settings_search"));
-            d.remove::<bool>(egui::Id::new("settings_ptt_recording"));
             d.remove::<Sought>(sought_id());
         });
         // (Anything typed for an account change is forgotten.)
@@ -1721,26 +1712,10 @@ impl RustCord {
         let v = match result {
             Err(e) => {
                 self.account_edit.error = Some(e);
-                // A refused verification needs a fresh one.
-                self.account_edit.mfa_data.clear();
                 return;
             }
             Ok(v) => v,
         };
-        if let Some(mfa) = v.get("__mfa") {
-            // The ways RustCord can answer (a security key or a texted code needs discord.com).
-            let methods: Vec<String> = mfa["methods"].as_array().into_iter().flatten().filter_map(|m| m["type"].as_str()).filter(|k| matches!(*k, "totp" | "password" | "backup")).map(String::from).collect();
-            if methods.is_empty() {
-                self.account_edit.error = Some(crate::i18n::tr("Discord wants a security key or a texted code for this, which RustCord can't do: make this change on discord.com.").into());
-                return;
-            }
-            self.account_edit.mfa_kind = methods[0].clone();
-            self.account_edit.mfa_data.clear();
-            self.account_edit.mfa = Some((mfa["ticket"].as_str().unwrap_or("").to_string(), methods));
-            self.account_edit.error = None;
-            return;
-        }
-        self.account_edit.mfa = None;
         self.account_edit.error = None;
         let keep_me = |app: &mut Self, v: &Value| {
             if let Ok(u) = serde_json::from_value::<discord::model::User>(v.clone()) {
@@ -1795,24 +1770,21 @@ impl RustCord {
         }
     }
 
-    /// Remember and send one step of an account change.
+    /// Send one step of an account change.
     fn account_send(&mut self, step: u8, method: reqwest::Method, path: &str, body: Option<Value>) {
         self.account_edit.step = step;
         self.account_edit.error = None;
-        self.account_edit.mfa = None;
-        self.account_edit.pending = Some((method, path.to_string(), body));
-        self.account_request(None);
+        self.api_form("us:acct", method, path, body);
     }
 
-    /// The card under an Account row while you change it: what to type, the
-    /// "verify it's you" step when Discord asks for one, errors, and Done.
+    /// The card under an Account row while you change it: what to type,
+    /// errors, and Done.
     fn account_editor(&mut self, ui: &mut Ui, t: &Theme, kind: u8) {
         if self.account_edit.kind != kind {
             return;
         }
         let busy = self.api_busy("us:acct");
         let mut send: Option<(u8, reqwest::Method, &str, Option<Value>)> = None;
-        let mut verify = false;
         let mut cancel = false;
         let e = &mut self.account_edit;
         Frame::none().fill(overlay(0.04)).stroke(Stroke::new(1.0_f32, t.border_subtle)).rounding(8.0).inner_margin(Margin::same(16.0)).show(ui, |ui| {
@@ -1821,118 +1793,90 @@ impl RustCord {
                 ui.label(RichText::new(crate::i18n::tr(label)).size(12.0).color(t.header_secondary));
                 ui.add_space(4.0);
                 Frame::none().fill(Color32::from_black_alpha(31)).stroke(Stroke::new(1.0_f32, overlay(0.2))).rounding(8.0).inner_margin(Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
-                    ui.add(TextEdit::singleline(text).password(secret).frame(false).desired_width(ui.available_width()));
+                    let field = ui.add(TextEdit::singleline(text).password(secret).frame(false).desired_width(ui.available_width()));
+                    super::no_undo(ui.ctx(), field.id);
                 });
                 ui.add_space(12.0);
             };
-            if let Some((_, methods)) = e.mfa.clone() {
-                // Discord's "verify it's you" before the change goes through.
-                ui.label(RichText::new(crate::i18n::tr("Verify it's you")).font(crate::style::medium(16.0)).color(t.header_primary));
-                ui.add_space(6.0);
-                if methods.len() > 1 {
-                    for m in &methods {
-                        let title = match m.as_str() {
-                            "totp" => "Authenticator app code",
-                            "backup" => "Backup code",
-                            _ => "Password",
-                        };
-                        if radio_row(ui, t, title, "", e.mfa_kind == *m) && e.mfa_kind != *m {
-                            e.mfa_kind = m.clone();
-                            e.mfa_data.clear();
+            match kind {
+                1 => {
+                    field(ui, "NEW USERNAME", &mut e.value, false);
+                    field(ui, "CURRENT PASSWORD", &mut e.password, true);
+                    ui.add_enabled_ui(!busy && !e.value.trim().is_empty() && !e.password.is_empty(), |ui| {
+                        if primary_button(ui, t, "Done").clicked() {
+                            send = Some((1, reqwest::Method::PATCH, "/users/@me", Some(json!({ "username": e.value.trim().to_lowercase(), "password": e.password }))));
                         }
-                    }
-                    ui.add_space(6.0);
+                    });
                 }
-                let (label, secret) = match e.mfa_kind.as_str() {
-                    "totp" => ("6-DIGIT CODE FROM YOUR AUTHENTICATOR APP", false),
-                    "backup" => ("8-DIGIT BACKUP CODE", false),
-                    _ => ("PASSWORD", true),
-                };
-                field(ui, label, &mut e.mfa_data, secret);
-                ui.add_enabled_ui(!busy && !e.mfa_data.trim().is_empty(), |ui| {
-                    verify = primary_button(ui, t, "Confirm").clicked();
-                });
-            } else {
-                match kind {
-                    1 => {
-                        field(ui, "NEW USERNAME", &mut e.value, false);
-                        field(ui, "CURRENT PASSWORD", &mut e.password, true);
-                        ui.add_enabled_ui(!busy && !e.value.trim().is_empty() && !e.password.is_empty(), |ui| {
-                            if primary_button(ui, t, "Done").clicked() {
-                                send = Some((1, reqwest::Method::PATCH, "/users/@me", Some(json!({ "username": e.value.trim().to_lowercase(), "password": e.password }))));
-                            }
-                        });
-                    }
-                    2 if !e.email_sent => {
-                        ui.add(egui::Label::new(RichText::new(crate::i18n::tr("To change your email, Discord first sends a verification code to your current address.")).size(14.0).color(t.text_normal)).wrap());
-                        ui.add_space(10.0);
-                        ui.add_enabled_ui(!busy, |ui| {
-                            if primary_button(ui, t, "Send Verification Code").clicked() {
-                                send = Some((10, reqwest::Method::PUT, "/users/@me/email", None));
-                            }
-                        });
-                    }
-                    2 if e.email_token.is_none() => {
-                        ui.add(egui::Label::new(RichText::new(crate::i18n::tr("Check your current email's inbox and enter the code Discord sent.")).size(14.0).color(t.text_normal)).wrap());
-                        ui.add_space(10.0);
-                        field(ui, "VERIFICATION CODE", &mut e.code, false);
-                        ui.add_enabled_ui(!busy && !e.code.trim().is_empty(), |ui| {
-                            if primary_button(ui, t, "Next").clicked() {
-                                send = Some((11, reqwest::Method::POST, "/users/@me/email/verify-code", Some(json!({ "code": e.code.trim() }))));
-                            }
-                        });
-                    }
-                    2 => {
-                        field(ui, "NEW EMAIL", &mut e.value, false);
-                        field(ui, "CURRENT PASSWORD", &mut e.password, true);
-                        ui.add_enabled_ui(!busy && e.value.contains('@') && !e.password.is_empty(), |ui| {
-                            if primary_button(ui, t, "Done").clicked() {
-                                send = Some((12, reqwest::Method::PATCH, "/users/@me", Some(json!({ "email": e.value.trim(), "email_token": e.email_token, "password": e.password }))));
-                            }
-                        });
-                    }
-                    3 => {
-                        field(ui, "CURRENT PASSWORD", &mut e.password, true);
-                        field(ui, "NEW PASSWORD", &mut e.value, true);
-                        field(ui, "CONFIRM NEW PASSWORD", &mut e.confirm, true);
-                        let matches = e.value == e.confirm;
-                        if !e.confirm.is_empty() && !matches {
-                            ui.label(RichText::new(crate::i18n::tr("The new passwords don't match.")).size(13.0).color(t.danger));
-                            ui.add_space(6.0);
+                2 if !e.email_sent => {
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tr("To change your email, Discord first sends a verification code to your current address.")).size(14.0).color(t.text_normal)).wrap());
+                    ui.add_space(10.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if primary_button(ui, t, "Send Verification Code").clicked() {
+                            send = Some((10, reqwest::Method::PUT, "/users/@me/email", None));
                         }
-                        ui.add_enabled_ui(!busy && matches && e.value.len() >= 8 && !e.password.is_empty(), |ui| {
-                            if primary_button(ui, t, "Done").clicked() {
-                                send = Some((3, reqwest::Method::PATCH, "/users/@me", Some(json!({ "password": e.password, "new_password": e.value }))));
+                    });
+                }
+                2 if e.email_token.is_none() => {
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tr("Check your current email's inbox and enter the code Discord sent.")).size(14.0).color(t.text_normal)).wrap());
+                    ui.add_space(10.0);
+                    field(ui, "VERIFICATION CODE", &mut e.code, false);
+                    ui.add_enabled_ui(!busy && !e.code.trim().is_empty(), |ui| {
+                        if primary_button(ui, t, "Next").clicked() {
+                            send = Some((11, reqwest::Method::POST, "/users/@me/email/verify-code", Some(json!({ "code": e.code.trim() }))));
+                        }
+                    });
+                }
+                2 => {
+                    field(ui, "NEW EMAIL", &mut e.value, false);
+                    field(ui, "CURRENT PASSWORD", &mut e.password, true);
+                    ui.add_enabled_ui(!busy && e.value.contains('@') && !e.password.is_empty(), |ui| {
+                        if primary_button(ui, t, "Done").clicked() {
+                            send = Some((12, reqwest::Method::PATCH, "/users/@me", Some(json!({ "email": e.value.trim(), "email_token": e.email_token, "password": e.password }))));
+                        }
+                    });
+                }
+                3 => {
+                    field(ui, "CURRENT PASSWORD", &mut e.password, true);
+                    field(ui, "NEW PASSWORD", &mut e.value, true);
+                    field(ui, "CONFIRM NEW PASSWORD", &mut e.confirm, true);
+                    let matches = e.value == e.confirm;
+                    if !e.confirm.is_empty() && !matches {
+                        ui.label(RichText::new(crate::i18n::tr("The new passwords don't match.")).size(13.0).color(t.danger));
+                        ui.add_space(6.0);
+                    }
+                    ui.add_enabled_ui(!busy && matches && e.value.len() >= 8 && !e.password.is_empty(), |ui| {
+                        if primary_button(ui, t, "Done").clicked() {
+                            send = Some((3, reqwest::Method::PATCH, "/users/@me", Some(json!({ "password": e.password, "new_password": e.value }))));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(crate::i18n::tr("Changing your password logs your other devices out. RustCord stays signed in.")).size(13.0).color(t.text_muted));
+                }
+                5 => {
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tr("Log out every other device? Discord will ask you to verify it's you.")).size(14.0).color(t.text_normal)).wrap());
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if action_button(ui, t, "Log Out All Known Devices", ButtonKind::Critical).clicked() {
+                                let hashes: Vec<&str> = e.device.split(',').collect();
+                                send = Some((5, reqwest::Method::POST, "/auth/sessions/logout", Some(json!({ "session_id_hashes": hashes }))));
                             }
                         });
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(crate::i18n::tr("Changing your password logs your other devices out. RustCord stays signed in.")).size(13.0).color(t.text_muted));
-                    }
-                    5 => {
-                        ui.add(egui::Label::new(RichText::new(crate::i18n::tr("Log out every other device? Discord will ask you to verify it's you.")).size(14.0).color(t.text_normal)).wrap());
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(!busy, |ui| {
-                                if action_button(ui, t, "Log Out All Known Devices", ButtonKind::Critical).clicked() {
-                                    let hashes: Vec<&str> = e.device.split(',').collect();
-                                    send = Some((5, reqwest::Method::POST, "/auth/sessions/logout", Some(json!({ "session_id_hashes": hashes }))));
-                                }
-                            });
-                            cancel = secondary_button(ui, t, "Cancel").clicked();
+                        cancel = secondary_button(ui, t, "Cancel").clicked();
+                    });
+                }
+                _ => {
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::trf("Log out {name}? Discord will ask you to verify it's you.", &[("name", &e.device_name)])).size(14.0).color(t.text_normal)).wrap());
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if action_button(ui, t, "Log Out", ButtonKind::Critical).clicked() {
+                                send = Some((4, reqwest::Method::POST, "/auth/sessions/logout", Some(json!({ "session_id_hashes": [e.device] }))));
+                            }
                         });
-                    }
-                    _ => {
-                        ui.add(egui::Label::new(RichText::new(crate::i18n::trf("Log out {name}? Discord will ask you to verify it's you.", &[("name", &e.device_name)])).size(14.0).color(t.text_normal)).wrap());
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(!busy, |ui| {
-                                if action_button(ui, t, "Log Out", ButtonKind::Critical).clicked() {
-                                    send = Some((4, reqwest::Method::POST, "/auth/sessions/logout", Some(json!({ "session_id_hashes": [e.device] }))));
-                                }
-                            });
-                            cancel = secondary_button(ui, t, "Cancel").clicked();
-                        });
-                    }
+                        cancel = secondary_button(ui, t, "Cancel").clicked();
+                    });
                 }
             }
             if busy {
@@ -1950,14 +1894,6 @@ impl RustCord {
         }
         if let Some((step, method, path, body)) = send {
             self.account_send(step, method, path, body);
-        }
-        if verify {
-            if let Some((ticket, _)) = self.account_edit.mfa.clone() {
-                let kind = self.account_edit.mfa_kind.clone();
-                let data = mfa_answer(&kind, &self.account_edit.mfa_data);
-                self.account_edit.error = None;
-                self.account_request(Some((ticket, kind, data)));
-            }
         }
     }
 
@@ -2219,7 +2155,7 @@ impl RustCord {
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             self.save_prefs();
             if self.prefs.sounds_allowed() {
-                self.audio.cue(crate::audio::Cue::Message, self.cue_volume());
+                self.audio.cue(crate::audio::Cue::Message, self.cue_volume(crate::audio::Cue::Message));
             }
         }
         note(ui, t, "How loud message sounds, incoming rings and call sounds are. Voices in calls keep their own volume.");
@@ -2239,7 +2175,7 @@ impl RustCord {
         if changed {
             self.save_prefs();
             if self.prefs.sound_message && self.prefs.sounds_allowed() {
-                self.audio.cue(crate::audio::Cue::Message, self.cue_volume());
+                self.audio.cue(crate::audio::Cue::Message, self.cue_volume(crate::audio::Cue::Message));
             }
         }
         self.message_sounds_ui(ui, t);
@@ -4165,7 +4101,7 @@ impl RustCord {
     /// The Push-to-Talk shortcut: its key, and a button that records the
     /// next key (or extra mouse button) you press, wherever the pointer is.
     fn ptt_shortcut_row(&mut self, ui: &mut Ui, t: &Theme) {
-        let rec_id = egui::Id::new("settings_ptt_recording");
+        let rec_id = egui::Id::new(crate::keybinds::PUSH_TO_TALK);
         let recording = ui.data(|d| d.get_temp::<bool>(rec_id).unwrap_or(false));
         let key = self.voice_ui.prefs.ptt_key;
         ui.horizontal(|ui| {
@@ -4632,12 +4568,25 @@ impl RustCord {
         if save {
             self.voice_ui.changed();
         }
+        ui.add_space(18.0);
+        field_label(ui, t, "Default User Volume");
+        let w = ui.available_width().min(420.0);
+        let r = volume_slider(ui, t, &mut self.voice_ui.prefs.default_user_volume, 200.0, w);
+        if r.changed() {
+            self.send_default_volume();
+        }
+        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+            self.voice_ui.changed();
+        }
+        note(ui, t, "How loud people in calls are until you change their own User Volume.");
 
         // Mic test: your voice as others get it (processing and send gate
         // applied), played back on the speaker above.
         ui.add_space(22.0);
         let testing = self.voice_ui.mic_testing();
         let auto = self.voice_ui.prefs.auto_sensitivity_on();
+        // The microphone's level right now: the mic test's, or the call's.
+        let mut live = if self.voice.as_ref().is_some_and(|v| v.connected) && !self.self_mute && !self.self_deaf { voice::call_input_level_db() } else { -100.0 };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let b = primary_button(ui, t, if testing { "Stop Testing" } else { "Mic Test" });
@@ -4647,6 +4596,7 @@ impl RustCord {
             let meter = self.voice_ui.test_meter(ui.input(|i| i.stable_dt));
             mic_meter(ui, if testing { meter } else { -100.0 }, self.voice_ui.prefs.meter_mark(), ui.available_width());
             if testing {
+                live = meter;
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             }
         });
@@ -4658,8 +4608,12 @@ impl RustCord {
             None => ui.label(RichText::new(crate::i18n::tr("Say something: RustCord plays your voice back the way others hear it. The bright part of the meter is what gets sent.")).size(13.0).color(t.text_muted)),
         };
 
-        ui.add_space(18.0);
-        field_label(ui, t, "Input Sensitivity");
+        // (Studio, and Custom's Always Open, are an open microphone: no sensitivity to set.)
+        let open_mic = self.voice_ui.prefs.open_mic();
+        if !open_mic {
+            ui.add_space(18.0);
+            field_label(ui, t, "Input Sensitivity");
+        }
         // Discord's switch. It uses noise suppression's speech detection, so it is
         // offered while noise suppression is on (and costs nothing extra).
         if self.voice_ui.prefs.voice_isolation {
@@ -4669,13 +4623,18 @@ impl RustCord {
             }
         }
         // The slider is for setting it yourself, as in Discord.
-        if !auto {
-            let (track, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 24.0), Sense::hover());
-            let mut v = self.voice_ui.prefs.input_sensitivity.clamp(-70.0, 0.0) + 70.0;
-            let (changed, done) =
-                super::voice_menu::paint_slider_fmt(ui, t, egui::Id::new("settings_in_sens"), track, &mut v, 70.0, |v| format!("{:.0} dB", v - 70.0));
+        if self.voice_ui.prefs.manual_sensitivity() {
+            // The level in numbers sits beside it, while there is one.
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width().min(490.0), 24.0), Sense::hover());
+            let track = row.with_max_x(row.right() - 70.0);
+            let mut db = self.voice_ui.prefs.input_sensitivity;
+            let (changed, done) = super::voice_menu::paint_sensitivity(ui, egui::Id::new("settings_in_sens"), track, &mut db, live);
+            if live > super::voice_menu::QUIETEST_DB {
+                ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, format!("{live:.0} dB"), egui::FontId::proportional(14.0), t.text_normal);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+            }
             if changed || done {
-                self.voice_ui.prefs.set_input_sensitivity(v - 70.0);
+                self.voice_ui.prefs.set_input_sensitivity(db);
                 if done {
                     self.voice_ui.changed();
                 } else {
@@ -4696,22 +4655,25 @@ impl RustCord {
         ui.add_space(16.0);
         subheading(ui, t, "Input Profile");
         let iso = self.voice_ui.prefs.voice_isolation;
-        let custom = self.voice_ui.prefs.custom_profile;
-        for (on, title, desc) in [
-            (true, "Voice Isolation", "Just your voice: background noise like fans, keys and traffic is cut out"),
-            (false, "Studio", "Pure audio: open mic with no processing"),
+        let profile = self.voice_ui.prefs.input_profile();
+        if profile.is_none() {
+            note(ui, t, "Noise Suppression was turned off, so no profile is chosen. Your microphone is still sent only above the Input Sensitivity level.");
+        }
+        for (pick, title, desc) in [
+            (InputProfile::VoiceIsolation, "Voice Isolation", "Just your voice: background noise like fans, keys and traffic is cut out"),
+            (InputProfile::Studio, "Studio", "Pure audio: open mic with no processing"),
+            (InputProfile::Custom, "Custom", "Advanced mode: set the processing switches below yourself."),
         ] {
-            if radio_row(ui, t, title, desc, !custom && iso == on) && (custom || iso != on) {
-                self.voice_ui.prefs.custom_profile = false;
-                self.voice_ui.set_voice_isolation(on);
+            if radio_row(ui, t, title, desc, profile == Some(pick)) && profile != Some(pick) {
+                self.voice_ui.prefs.set_input_profile(pick);
                 self.voice_ui.changed();
             }
         }
-        if radio_row(ui, t, "Custom", "Advanced mode: set the processing switches below yourself.", custom) && !custom {
-            self.voice_ui.prefs.custom_profile = true;
+        if profile == Some(InputProfile::Custom) {
+        if let Some(v) = toggle_row(ui, t, "Always Open", "Sends everything your microphone picks up, whatever the Input Sensitivity.", self.voice_ui.prefs.always_open) {
+            self.voice_ui.prefs.always_open = v;
             self.voice_ui.changed();
         }
-        if custom {
         if let Some(v) = toggle_row(ui, t, "Noise Suppression", "Reduces background noise from your microphone.", iso) {
             self.voice_ui.set_voice_isolation(v);
         }
@@ -4726,7 +4688,7 @@ impl RustCord {
         }
         subheading(ui, t, "Input Mode");
         let ptt = self.voice_ui.prefs.push_to_talk;
-        let activity = if auto { "RustCord sends while it hears you speak." } else { "RustCord sends while you speak, above the Input Sensitivity level." };
+        let activity = if open_mic { "Your microphone stays open: everything it picks up is sent." } else if auto { "RustCord sends while it hears you speak." } else { "RustCord sends while you speak, above the Input Sensitivity level." };
         for (on, title, desc) in [
             (false, "Voice Activity", activity),
             (true, "Push to Talk", "Your microphone is sent only while you hold the shortcut, in any app."),
@@ -4772,6 +4734,27 @@ impl RustCord {
             }
         }
         if self.voice_ui.prefs.sounds {
+            use crate::audio::Cue;
+            let w = ui.available_width().min(420.0);
+            for (label, cue) in [("Join and Leave Volume", Cue::UserJoin), ("Mute and Deafen Volume", Cue::Mute), ("Ring Volume", Cue::Ringing)] {
+                field_label(ui, t, label);
+                let prefs = &mut self.voice_ui.prefs;
+                let value = match cue {
+                    Cue::Mute => &mut prefs.mute_sounds_volume,
+                    Cue::Ringing => &mut prefs.ring_sounds_volume,
+                    _ => &mut prefs.join_sounds_volume,
+                };
+                let r = volume_slider(ui, t, value, 100.0, w);
+                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                    self.voice_ui.changed();
+                    // (A ring loops until it's answered: no preview.)
+                    if cue != Cue::Ringing {
+                        self.voice_cue(cue);
+                    }
+                }
+                ui.add_space(8.0);
+            }
+            note(ui, t, "On top of Notification Volume. Streams starting and stopping count as Join and Leave, Push to Talk as Mute and Deafen.");
             let mut seen: Vec<&str> = Vec::new();
             let mut flip: Option<(&'static str, bool)> = None;
             for cue in crate::audio::Cue::ALL {
@@ -4790,7 +4773,7 @@ impl RustCord {
                         }
                         let play = ui.add(egui::Label::new(RichText::new(crate::i18n::tr("Preview")).size(13.0).color(t.text_link)).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
                         if play.clicked() && self.prefs.sounds_allowed() && !matches!(cue, crate::audio::Cue::Calling | crate::audio::Cue::Ringing) {
-                            self.audio.cue(cue, self.cue_volume());
+                            self.audio.cue(cue, self.cue_volume(cue));
                         }
                     });
                 });
@@ -4847,6 +4830,7 @@ impl RustCord {
         if button_row(ui, t, "Reset all Voice & Video settings", "Return to the default set of Voice & Video settings: devices, volumes, input sensitivity, input profile, input mode and sounds.", if sure { "Click again to confirm" } else { "Reset Voice Settings" }, ButtonKind::Critical) {
             if sure {
                 self.voice_ui.prefs.reset();
+                self.send_default_volume();
                 self.voice_ui.changed();
                 self.prefs.muted_cues.clear();
                 self.save_prefs();
@@ -4934,7 +4918,7 @@ pub fn mic_meter(ui: &mut Ui, level_db: f32, threshold_db: f32, width: f32) {
 
 /// The invite code of RustCord's community server (About's "Join the
 /// RustCord community"; the button is hidden while this is empty).
-const COMMUNITY_INVITE: &str = "TgKP2PYwc8";
+pub(super) const COMMUNITY_INVITE: &str = "TgKP2PYwc8";
 
 impl RustCord {
     fn about_tab(&mut self, ui: &mut Ui, t: &Theme) {

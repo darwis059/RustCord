@@ -17,20 +17,10 @@ const CARD_W: f32 = 300.0;
 const FORM_MIN: f32 = 380.0;
 const GAP: f32 = 8.0;
 
-/// The banner presets: the colour Discord saves (the swatch's top) and the
-/// swatch's bottom (as Discord's swatches fade lighter downwards).
-const BANNERS: [(Option<&str>, u32); 10] = [
-    (None, 0xfefefd),
-    (Some("#ff1c90"), 0xff8de5),
-    (Some("#e81d1e"), 0xff8569),
-    (Some("#e86e1d"), 0xffc370),
-    (Some("#e8c02f"), 0xfffe88),
-    (Some("#71368a"), 0xc382dc),
-    (Some("#029FFC"), 0x91f2ff),
-    (Some("#4fe2ca"), 0xaefdfc),
-    (Some("#406601"), 0x90b554),
-    (Some("#272727"), 0x6d6d6d),
-];
+/// The banner presets, as Discord saves them. The default (none) has the
+/// icon's colour: [`default_banner`].
+const BANNERS: [Option<&str>; 10] =
+    [None, Some("#ff1c90"), Some("#e81d1e"), Some("#e86e1d"), Some("#e8c02f"), Some("#71368a"), Some("#029FFC"), Some("#4fe2ca"), Some("#406601"), Some("#272727")];
 
 /// A trait: a word or two about the server, with a Unicode emoji.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -265,18 +255,22 @@ fn heading(ui: &mut Ui, t: &Theme, text: &str, sub: Option<&str>) {
     ui.add_space(10.0);
 }
 
-/// A swatch fading from `top` to `bottom`, with a ring when chosen.
-fn banner_swatch(ui: &mut Ui, t: &Theme, size: Vec2, (top, bottom): (u32, u32), selected: bool) -> Response {
+/// The default banner's colour: the main colour of the server's icon as it is
+/// edited here (`saved`: the one it has), else the theme's.
+fn default_banner(ui: &Ui, t: &Theme, g: Id, icon: &IconEdit, saved: Option<&str>) -> Color32 {
+    match icon {
+        IconEdit::New { .. } => crate::palette::get(ICON_PREVIEW).map(|[r, g, b]| Color32::from_rgb(r, g, b)),
+        IconEdit::Remove => None,
+        IconEdit::Keep => saved.and_then(|hash| super::super::invite_card::icon_color(ui, g, hash)),
+    }
+    .unwrap_or_else(|| t.server_banner())
+}
+
+/// A banner to choose, in its colour, with a ring when chosen.
+fn banner_swatch(ui: &mut Ui, t: &Theme, size: Vec2, color: Color32, selected: bool) -> Response {
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let mut mesh = egui::Mesh::default();
-    for (y, c) in [(r.top(), rgb(top)), (r.bottom(), rgb(bottom))] {
-        mesh.colored_vertex(pos2(r.left(), y), c);
-        mesh.colored_vertex(pos2(r.right(), y), c);
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 2, 3);
-    ui.painter().add(egui::Shape::mesh(mesh));
+    super::super::invite_card::paint_banner(ui, r, color, 0.0);
     if selected {
         ui.painter().rect_stroke(r.shrink(1.0), 2.0, Stroke::new(2.0_f32, t.header_primary));
         ui.painter().rect_stroke(r.shrink(3.0), 1.0, Stroke::new(1.0_f32, t.bg_primary));
@@ -354,17 +348,18 @@ impl RustCord {
         heading(ui, t, "Banner", None);
         let sw = ((w - 4.0 * GAP) / 5.0).floor().max(8.0);
         let sh = (sw * 0.56).clamp(40.0, 64.0);
+        let default = default_banner(ui, t, g, icon_edit, p.icon_hash.as_deref());
         for row in BANNERS.chunks(5) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
-                for &(colour, bottom) in row {
-                    let top = colour.and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok()).unwrap_or(0xc8c3b3);
+                for &colour in row {
+                    let color = colour.and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok()).map_or(default, rgb);
                     let selected = p.custom_banner.is_none() && match (colour, p.brand.as_deref()) {
                         (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
                         (None, None) => true,
                         _ => false,
                     };
-                    if banner_swatch(ui, t, vec2(sw, sh), (top, bottom), selected).clicked() {
+                    if banner_swatch(ui, t, vec2(sw, sh), color, selected).clicked() {
                         p.select_banner(colour);
                     }
                 }
@@ -632,7 +627,8 @@ impl RustCord {
         };
         Frame::none().fill(t.bg_floating).rounding(12.0).stroke(Stroke::new(1.0_f32, t.border_subtle)).show(ui, |ui| {
             ui.set_width(CARD_W);
-            self.guild_card(ui, t, p, CARD_W, icon, MAX_TRAITS, |_| {});
+            let banner = p.brand_color().map(rgb).unwrap_or_else(|| default_banner(ui, t, g, &st.icon, p.icon_hash.as_deref()));
+            self.guild_card(ui, t, p, CARD_W, banner, icon, MAX_TRAITS, |_| {});
         });
     }
 }
@@ -697,13 +693,13 @@ mod tests {
         let mut body = expected();
         body["custom_banner"] = Value::Null;
         let colours = ["#ff1c90", "#e81d1e", "#e86e1d", "#e8c02f", "#71368a", "#029FFC", "#4fe2ca", "#406601", "#272727"];
-        for ((colour, _), expected) in BANNERS.iter().skip(1).zip(colours) {
+        for (colour, expected) in BANNERS.iter().skip(1).zip(colours) {
             draft.select_banner(*colour);
             body["brand_color_primary"] = json!(expected);
             assert_eq!(draft.body(&IconEdit::Keep), body);
         }
         let mut draft = ProfileDraft::from_value(&profile());
-        draft.select_banner(BANNERS[0].0);
+        draft.select_banner(BANNERS[0]);
         body["brand_color_primary"] = Value::Null;
         assert_eq!(draft.body(&IconEdit::Keep), body);
     }

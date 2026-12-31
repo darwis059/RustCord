@@ -297,6 +297,9 @@ pub(super) const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 // ---- state ---------------------------------------------------------------------
 
+/// What the settings of a server or channel are drawn in, over the app.
+pub(super) const LAYER: &str = "server_settings";
+
 fn state_id() -> egui::Id {
     egui::Id::new("server_settings_state")
 }
@@ -1343,9 +1346,6 @@ impl RustCord {
                     if matches!(p, Pending::SaveTag) && (e.contains("429") || e.to_lowercase().contains("rate limit")) {
                         text = tr("Too many server tag updates. Please try again later.").into();
                     }
-                    if matches!(p, Pending::DeleteGuild) && (e.to_lowercase().contains("two factor") || e.contains("60003")) {
-                        text.push_str(tr(" (Discord wants your two-factor code: delete it on discord.com)"));
-                    }
                     self.toast(text, true);
                     if let (Pending::MoveRoles(before), Some(g)) = (p, self.ss_guild(st.target)) {
                         if let Some(list) = self.ss_list_mut(&tag_roles(g)) {
@@ -1395,7 +1395,7 @@ impl RustCord {
                         }
                     }
                 }
-                // The tag card and the tag picker show the same profile.
+                // The tag card shows the same profile.
                 if let Ok(profile) = discord::model::GuildProfile::deserialize(&v) {
                     self.guild_profiles.insert(g, Ok(profile));
                 }
@@ -1405,8 +1405,12 @@ impl RustCord {
                 let Some(g) = guild else { return };
                 st.tag = Some(Edit::new(TagDraft::from_value(&v)));
                 st.load_profile(&v);
-                // The tag card and the tag picker show the same profile.
+                // The tag card shows the same profile, and the tag picker the
+                // server's tag.
                 if let Ok(profile) = discord::model::GuildProfile::deserialize(&v) {
+                    if let Some(gs) = self.store.guilds.get_mut(&g) {
+                        gs.guild.profile = Some(discord::model::GuildTag { tag: profile.tag.clone(), badge: profile.badge_hash.clone() });
+                    }
                     self.guild_profiles.insert(g, Ok(profile));
                 }
                 self.api_results.insert(tag_profile(g), Ok(v));
@@ -1416,6 +1420,11 @@ impl RustCord {
                 let d = RoleDraft::from_value(&v);
                 self.ss_list_upsert(&tag_roles(g), &v);
                 self.store.upsert_role(&json!({ "guild_id": g.to_string(), "role": v }));
+                // (Something was changed on the role shown while the new one was
+                // being made: it stays, and the new one is in the list.)
+                if matches!(p, Pending::CreateRole) && st.role_sel.is_some() && st.role.as_ref().is_some_and(Edit::dirty) {
+                    return;
+                }
                 st.hex = hex_for(d.color);
                 st.role_styles = None;
                 if matches!(p, Pending::CreateRole) {
@@ -1629,6 +1638,11 @@ impl RustCord {
                     Ok(img) => {
                         self.ctx.forget_image(ICON_PREVIEW);
                         self.ctx.include_bytes(ICON_PREVIEW, egui::load::Bytes::Shared(img.bytes));
+                        // (Its main colour, for the default banner.)
+                        if let Ok(egui::load::ImagePoll::Ready { image }) = self.ctx.try_load_image(ICON_PREVIEW, egui::SizeHint::default()) {
+                            let rgba: Vec<u8> = image.pixels.iter().flat_map(egui::Color32::to_srgba_unmultiplied).collect();
+                            crate::palette::remember(ICON_PREVIEW, crate::palette::pair(&rgba, image.size[0], image.size[1]));
+                        }
                         st.icon = IconEdit::New { data_uri: img.data_uri.into() };
                     }
                     Err(e) => self.toast(e, true),
@@ -1819,7 +1833,7 @@ impl RustCord {
         match prepare_image(&path, 1920, 10 << 20) {
             Ok(img) => {
                 let body = json!({ field: img.data_uri });
-                self.api(&tag_guild(g), Method::PATCH, format!("/guilds/{g}"), Some(body));
+                self.ss_patch_guild(g, body);
             }
             Err(e) => self.toast(e, true),
         }
@@ -1950,17 +1964,19 @@ impl RustCord {
         let screen = ctx.screen_rect();
         let rect = Rect::from_min_max(pos2(screen.left(), screen.top() + super::TITLE_BAR), screen.max);
         // Discord: sidebar `flex: 1 0 218px`, content `flex: 1 1 800px`.
-        let side_w = 218.0 + ((rect.width() - 1018.0) / 2.0).max(0.0);
+        // (On a whole pixel: half a one between the two would let the app behind show through.)
+        let px = ctx.pixels_per_point();
+        let side_w = ((218.0 + ((rect.width() - 1018.0) / 2.0).max(0.0)) * px).round() / px;
         let side = Rect::from_min_max(rect.min, pos2(rect.left() + side_w, rect.bottom()));
         let content = Rect::from_min_max(pos2(side.right(), rect.top()), rect.max);
         let col_w = (content.width() - 140.0).clamp(240.0, 740.0);
         let col_left = content.left() + 40.0;
 
-        egui::Area::new(egui::Id::new("server_settings")).order(Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new(LAYER)).order(Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
             // Covers the app: clicks and hover stop here.
             ui.allocate_exact_size(rect.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0.0, t.bg_primary);
             ui.painter().rect_filled(side, 0.0, t.bg_secondary);
-            ui.painter().rect_filled(content, 0.0, t.bg_primary);
 
             let mut sui = ui.new_child(UiBuilder::new().max_rect(side).layout(Layout::top_down(Align::Min)));
             crate::ui::scroll::vertical().id_salt("ss_sidebar").auto_shrink([false, false]).drag_to_scroll(false).show(&mut sui, |ui| {
@@ -2263,24 +2279,29 @@ impl RustCord {
         section(ui, t, "SERVER WIDGET");
         help(ui, t, "Embed an HTML widget on your website to display your online members, voice channels and invite link.");
         ui.add_space(12.0);
-        let wtag = tag_widget(g);
+        // (Under a tag of its own: a failed save leaves what is loaded alone.)
+        let (wtag, save) = (tag_widget(g), format!("ss:widget-save:{g}"));
+        self.on_answer(acts, save.clone(), move |app, r| match r {
+            Ok(v) => drop(app.api_results.insert(tag_widget(g), Ok(v))),
+            Err(e) => app.toast(trf("Couldn't save the server settings: {e}", &[("e", &e)]), true),
+        });
+        let saving = self.api_busy(&save);
+        let send = move |body: Value| Act::Run(Box::new(move |app: &mut RustCord| app.api(&save, Method::PATCH, format!("/guilds/{g}/widget"), Some(body))));
         match self.api_result(&wtag) {
             Some(Ok(w)) => {
                 let mut on = vbool(w, "enabled");
                 let mut channel = vid(w, "channel_id");
-                if switch_row(ui, t, "Enable Server Widget", None, &mut on) {
-                    let body = json!({ "enabled": on, "channel_id": opt_id(channel) });
-                    acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.api(&tag_widget(g), Method::PATCH, format!("/guilds/{g}/widget"), Some(body)))));
+                if ui.add_enabled_ui(!saving, |ui| switch_row(ui, t, "Enable Server Widget", None, &mut on)).inner {
+                    acts.push(send.clone()(json!({ "enabled": on, "channel_id": opt_id(channel) })));
                 }
                 help(ui, t, "By enabling the widget, your server profile will be visible to others outside your server members.");
                 if on {
                     ui.add_space(12.0);
                     section(ui, t, "INVITE CHANNEL");
                     let before = channel;
-                    channel_combo(ui, t, "ss_widget_channel", &mut channel, &text, "No Invite", false);
+                    ui.add_enabled_ui(!saving, |ui| channel_combo(ui, t, "ss_widget_channel", &mut channel, &text, "No Invite", false));
                     if channel != before {
-                        let body = json!({ "enabled": true, "channel_id": opt_id(channel) });
-                        acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.api(&tag_widget(g), Method::PATCH, format!("/guilds/{g}/widget"), Some(body)))));
+                        acts.push(send(json!({ "enabled": true, "channel_id": opt_id(channel) })));
                     }
                     ui.add_space(8.0);
                     let id = g.to_string();
@@ -2316,6 +2337,7 @@ impl RustCord {
 
     fn ss_boost_perks(&self, ui: &mut Ui, t: &Theme, st: &mut Ss, acts: &mut Vec<Act>, g: Id) {
         title(ui, t, "Boost Perks");
+        self.poll_guild_patch(acts, g);
         let Some(gs) = self.store.guilds.get(&g) else { return };
         let Some(edit) = st.guild.as_mut() else {
             self.ss_loaded(ui, t, &tag_guild(g), &format!("/guilds/{g}"), acts);
@@ -2369,13 +2391,13 @@ impl RustCord {
                 continue;
             }
             let has = self.api_result(&tag_guild(g)).and_then(|r| r.as_ref().ok()).is_some_and(|v| v[field].is_string());
+            let ready = !self.guild_saving(g);
             ui.horizontal(|ui| {
-                if btn(ui, t, Btn::Primary, "Upload Image", true).clicked() {
+                if btn(ui, t, Btn::Primary, "Upload Image", ready).clicked() {
                     acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.ss_upload_guild_image(g, key))));
                 }
-                if has && btn(ui, t, Btn::Secondary, "Remove", true).clicked() {
-                    let body = json!({ key: Value::Null });
-                    acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.api(&tag_guild(g), Method::PATCH, format!("/guilds/{g}"), Some(body)))));
+                if has && btn(ui, t, Btn::Secondary, "Remove", ready).clicked() {
+                    safety_pages::patch_guild(acts, g, json!({ key: Value::Null }));
                 }
             });
         }
@@ -2402,26 +2424,56 @@ impl RustCord {
             }
             return;
         }
-        let vtag = format!("ss:vanity:{g}");
-        let Some(Ok(v)) = self.api_result(&vtag) else {
-            acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.api_get_once(&format!("ss:vanity:{g}"), format!("/guilds/{g}/vanity-url")))));
-            super::chat_placeholder::text_rows(ui, 3, t.text_normal, 2);
-            return;
-        };
+        self.ss_custom_link(ui, t, acts, g);
+    }
+
+    /// The custom invite link. It is loaded and saved under two tags: a save
+    /// that waits (Discord wants to see that it's you first) or fails leaves
+    /// the link that is loaded alone.
+    fn ss_custom_link(&self, ui: &mut Ui, t: &Theme, acts: &mut Vec<Act>, g: Id) {
+        let (tag, path) = (format!("ss:vanity:{g}"), format!("/guilds/{g}/vanity-url"));
+        let save = format!("ss:vanity-save:{g}");
+        let id = egui::Id::new(("ss_vanity", g.0));
+        let failed = id.with("failed");
+        let loaded = tag.clone();
+        self.on_answer(acts, save.clone(), move |app, r| match r {
+            Ok(v) => {
+                app.api_results.insert(loaded, Ok(v));
+                app.ctx.data_mut(|d| {
+                    d.remove::<String>(id);
+                    d.remove::<String>(failed);
+                });
+            }
+            Err(e) => app.ctx.data_mut(|d| d.insert_temp(failed, e)),
+        });
+        self.ss_want(acts, tag.clone(), path.clone());
+        let Some(v) = self.ss_loaded(ui, t, &tag, &path, acts) else { return };
         let current = vstr(v, "code").to_string();
         let uses = vu64(v, "uses");
-        let id = egui::Id::new(("ss_vanity", g.0));
+        let saving = self.api_busy(&save);
         let mut code = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| current.clone());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("discord.gg/").color(t.text_muted));
-            input(ui, t, id.with("edit"), &mut code, "your-server", 1, 25, 220.0);
-            let changed = code.trim() != current;
-            if btn(ui, t, Btn::Primary, "Save", changed && !code.trim().is_empty()).clicked() {
+        // (As tall as the field, so what stands before it is centred on it.)
+        let row = vec2(ui.available_width(), 40.0);
+        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            ui.label(RichText::new("discord.gg/").size(15.0).color(t.text_muted));
+            let field = ui.add_enabled_ui(!saving, |ui| input(ui, t, id.with("edit"), &mut code, "your-server", 1, 25, 220.0)).inner;
+            if field.changed() {
+                ui.data_mut(|d| d.remove::<String>(failed));
+            }
+            let ready = !saving && !code.trim().is_empty() && code.trim() != current;
+            if btn(ui, t, Btn::Primary, if saving { "Saving…" } else { "Save" }, ready).clicked() {
                 let body = json!({ "code": code.trim() });
-                acts.push(Act::Run(Box::new(move |app: &mut RustCord| app.api(&format!("ss:vanity:{g}"), Method::PATCH, format!("/guilds/{g}/vanity-url"), Some(body)))));
+                acts.push(Act::Run(Box::new(move |app: &mut RustCord| {
+                    app.ctx.data_mut(|d| d.remove::<String>(failed));
+                    app.api(&save, Method::PATCH, path, Some(body));
+                })));
             }
         });
         ui.data_mut(|d| d.insert_temp(id, code));
+        if let Some(why) = ui.data(|d| d.get_temp::<String>(failed)) {
+            ui.add_space(6.0);
+            ui.label(RichText::new(why).size(14.0).color(t.danger));
+        }
         if !current.is_empty() {
             ui.add_space(6.0);
             help(ui, t, &trf("discord.gg/{code} has been used {uses} times.", &[("code", &current), ("uses", &uses)]));
@@ -2567,8 +2619,16 @@ impl RustCord {
             ui.vertical(|ui| {
                 ui.set_width(left_w);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if back_link(ui, t).clicked() && st.can_leave(now) {
+                let back = back_link(ui, t);
+                // (Discord's "+" for another role, level with "Back".)
+                let creating = st.busy(|p| matches!(p, Pending::CreateRole));
+                let at = Rect::from_center_size(pos2(back.rect.left() + left_w - 16.0, back.rect.center().y), vec2(24.0, 24.0));
+                let add = super::put_over(ui, at, |ui: &mut Ui| icon_button(ui, t, icon::ADD, grant & MANAGE_ROLES != 0 && !creating)).on_hover_text(tr("Create Role"));
+                add.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !creating, tr("Create Role")));
+                if back.clicked() && st.can_leave(now) {
                     st.role_sel = None;
+                } else if add.clicked() && st.can_leave(now) {
+                    acts.push(Act::CreateRole);
                 }
                 ui.add_space(12.0);
                 let order = roles.iter().filter(|r| r.id != g).chain(roles.iter().filter(|r| r.id == g));
@@ -3503,12 +3563,8 @@ fn input(ui: &mut Ui, t: &Theme, id: egui::Id, text: &mut String, hint: &str, ro
         .stroke(Stroke::new(1.0_f32, overlay(0.2)))
         .inner_margin(Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
-            // (Emoji in a name or topic show as pictures.)
-            super::emoji_text_edit(ui, text, rows > 1, FontId::proportional(15.0), t.text_normal, |edit| {
-                let edit = if rows > 1 { edit.desired_rows(rows) } else { edit };
-                edit.id(id).frame(false).hint_text(tr(hint)).char_limit(limit).desired_width((width - 22.0).max(40.0))
-            })
-            .response
+            let edit = if rows > 1 { TextEdit::multiline(text).desired_rows(rows) } else { TextEdit::singleline(text) };
+            ui.add(edit.id(id).frame(false).font(FontId::proportional(15.0)).text_color(t.text_normal).hint_text(tr(hint)).char_limit(limit).desired_width((width - 22.0).max(40.0)))
         });
     if out.inner.has_focus() {
         ui.painter().rect_stroke(out.response.rect, 8.0, Stroke::new(1.0_f32, t.text_link));

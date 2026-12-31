@@ -326,7 +326,9 @@ each folder), changed so text looks as it does in Chrome and so the window costs
 text is in the folder), changed for Windows (`src/host/wasapi`) and without its examples: microphone sound Windows
 flags as silent is silence, a microphone also opens in formats it has to be converted to, a
 microphone Windows blocks is told apart from one that is missing, and the default speaker and
-microphone still open after a sound device was unplugged.
+microphone still open after a sound device was unplugged. For Linux (`src/host/pulseaudio`), PulseAudio
+is reached over one shared connection under RustCord's name, its default devices are the server's
+to place and a silent microphone doesn't hold up the call.
 
 ## Discord's artwork and fonts
 

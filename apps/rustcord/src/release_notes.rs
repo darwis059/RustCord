@@ -32,28 +32,25 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62",
-    date: (2026, 12, 28),
+    version: "0.4.65",
+    date: (2026, 12, 30),
     sections: &[
         Section {
             kind: Kind::New,
             changes: &[
-                ("Screen sharing on Macs.", "Share a window or your whole screen in calls, now on macOS too."),
-                ("Notifications you can answer.", "Reply, react or mark a message as read right from the Windows notification."),
-                ("Leave a stream, stay in the call.", "Stop Watching is one click away, and the mouse wheel zooms into a stream."),
-                ("Pick with the keyboard.", "Arrow keys and Enter choose emoji and stickers, and /gif and /sticker search for them."),
-            ],
-        },
-        Section {
-            kind: Kind::Improved,
-            changes: &[
-                ("Closer to Discord's website.", "Messages go out and chats load as on the website, which should mean fewer “suspicious activity” warnings."),
-                ("Search by user ID.", "Paste someone's ID into the search, and RustCord fills in their name."),
+                ("Discord's checks, everywhere.", "A captcha or a request to verify it's you now shows for every action, as in Discord's own app."),
+                ("Warnings from Discord.", "RustCord shows when Discord limits your account or a server, or needs something from you."),
+                ("Call timers in the channel list.", "Voice channels with people in them show in green how long the call has been going, whether you're in it or not."),
+                ("Two lists on the RAM Leaderboard.", "One for 10 MB and up, one for any number. Point at a name to see when it was recorded."),
             ],
         },
         Section {
             kind: Kind::Fixed,
-            changes: &[("Headphones and microphones.", "Calls keep their sound when you connect or disconnect headphones.")],
+            changes: &[
+                ("Streams that crashed.", "RustCord no longer closes when your graphics card is busy for a moment."),
+                ("Yellow borders.", "Windows 10 no longer draws one around the window or screen you share."),
+                ("Custom invite links.", "Changing your server's link no longer hangs when Discord wants to verify you first."),
+            ],
         },
     ],
 };

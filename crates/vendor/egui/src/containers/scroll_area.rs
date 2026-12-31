@@ -583,7 +583,13 @@ impl ScrollArea {
             }
         }
 
-        let content_max_rect = Rect::from_min_size(inner_rect.min - state.offset, content_max_size);
+        // (RustCord: the content moves by whole screen pixels, as in browsers. At a fraction of
+        // one, what is rounded to pixels in it lands differently from offset to offset: lines
+        // blur, and the content's height changes a little, which made a page jump up and down
+        // under the wheel at its end.)
+        let pixels_per_point = ctx.pixels_per_point();
+        let drawn_offset = (state.offset * pixels_per_point).round() / pixels_per_point;
+        let content_max_rect = Rect::from_min_size(inner_rect.min - drawn_offset, content_max_size);
         let mut content_ui = ui.new_child(
             UiBuilder::new()
                 .ui_stack_info(UiStackInfo::new(UiKind::ScrollArea))
@@ -934,10 +940,15 @@ impl Prepared {
                     });
 
                     let scrolling_up = state.offset[d] > 0.0 && scroll_delta > 0.0;
-                    let scrolling_down = state.offset[d] < max_offset[d] && scroll_delta < 0.0;
+                    // (RustCord: within a pixel of the end is the end.)
+                    let end = max_offset[d] - 1.0 / ui.ctx().pixels_per_point();
+                    let scrolling_down = state.offset[d] < end && scroll_delta < 0.0;
 
                     if scrolling_up || scrolling_down {
                         state.offset[d] -= scroll_delta;
+                        if scrolling_down && state.offset[d] >= end {
+                            state.offset[d] = max_offset[d];
+                        }
 
                         // Clear scroll delta so no parent scroll will use it:
                         ui.ctx().input_mut(|input| {

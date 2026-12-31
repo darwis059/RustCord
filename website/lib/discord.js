@@ -1,6 +1,6 @@
 // The Discord side of a donation through PayPal: who connected their account before paying, and
 // the role they get once PayPal confirms the payment. No bot has to run for this: each step is a
-// request to Discord with the bot's token.
+// request to Discord with the bot's token. The RAM leaderboard (ram.js) asks Discord here too.
 import { shownName } from "./donations.js";
 
 const API = "https://discord.com/api/v10";
@@ -16,15 +16,28 @@ export const ready = (env) => Boolean(env.DISCORD_ID && env.DISCORD_SECRET && en
 export const askUrl = (env, state) =>
   `https://discord.com/oauth2/authorize?${new URLSearchParams({ client_id: env.DISCORD_ID, response_type: "code", redirect_uri: CALLBACK, scope: "identify guilds.join", state })}`;
 
+/** Who gave Discord's answer, and the permission it stands for. */
+export async function identity(env, answer) {
+  const form = new URLSearchParams({ grant_type: "authorization_code", code: answer, redirect_uri: CALLBACK, client_id: env.DISCORD_ID, client_secret: env.DISCORD_SECRET });
+  const { access_token: token } = await ok(await discord("POST", "/oauth2/token", form));
+  return { token, user: await ok(await discord("GET", "/users/@me", null, `Bearer ${token}`)) };
+}
+
+/** Hands a permission back: the site is done with that account. */
+export async function handBack(env, token) {
+  const form = new URLSearchParams({ token, client_id: env.DISCORD_ID, client_secret: env.DISCORD_SECRET });
+  await discord("POST", "/oauth2/token/revoke", form).catch((error) => console.log(`discord: ${error.message}`));
+}
+
+/** An account as everybody on Discord sees it. */
+export const account = async (env, id) => ok(await discord("GET", `/users/${id}`, null, `Bot ${env.DISCORD_TOKEN}`));
+
 /**
  * Remembers who said yes under a new code, and answers with PayPal's page for them. PayPal sends
  * the code back with the payment.
  */
 export async function connect(env, answer) {
-  const form = new URLSearchParams({ grant_type: "authorization_code", code: answer, redirect_uri: CALLBACK, client_id: env.DISCORD_ID, client_secret: env.DISCORD_SECRET });
-  const { access_token: token } = await ok(await discord("POST", "/oauth2/token", form));
-  const user = await ok(await discord("GET", "/users/@me", null, `Bearer ${token}`));
-
+  const { token, user } = await identity(env, answer);
   const now = Math.floor(Date.now() / 1000);
   const code = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
   // Whoever connected and didn't donate is forgotten after a week. A permission has run out by then,
@@ -52,11 +65,7 @@ export async function thank(env, donor) {
   const role = added || given.ok ? "given" : `refused: ${given.status} ${(await given.text()).slice(0, 200)}`;
   if (role !== "given") console.log(`discord: ${role}`);
   await env.DB.prepare("UPDATE donors SET role = ?, token = NULL WHERE code = ?").bind(role, donor.code).run();
-  if (donor.token) {
-    // The site is done with their account.
-    const form = new URLSearchParams({ token: donor.token, client_id: env.DISCORD_ID, client_secret: env.DISCORD_SECRET });
-    await discord("POST", "/oauth2/token/revoke", form).catch((error) => console.log(`discord: ${error.message}`));
-  }
+  if (donor.token) await handBack(env, donor.token);
 }
 
 async function discord(method, path, body, authorization) {

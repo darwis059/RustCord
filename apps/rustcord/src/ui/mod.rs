@@ -2,7 +2,7 @@
 
 mod badge_notice;
 mod call;
-pub(crate) mod captcha;
+mod captcha;
 pub(crate) mod call_popout;
 mod chat;
 mod code_view;
@@ -10,6 +10,8 @@ mod conversation;
 pub(crate) mod picture_editor;
 pub(crate) mod chat_cache;
 mod chat_placeholder;
+pub mod account_alerts;
+pub mod checks;
 pub mod emoji_frecency;
 pub(crate) mod compose_tools;
 mod format_bar;
@@ -55,6 +57,7 @@ pub mod message_motion;
 pub mod press;
 mod popups;
 mod user_history;
+mod verify;
 mod new_guild_settings;
 mod message_log;
 pub(crate) mod own_look;
@@ -64,6 +67,7 @@ mod gallery;
 mod chat_export;
 mod image_zoom;
 pub mod process_viewer;
+pub mod ram_board;
 mod profile;
 pub use profile::ReplySource;
 pub use profile::ProfileMore;
@@ -234,6 +238,7 @@ impl RustCord {
         let t = self.theme.clone();
         let location: Option<(Option<String>, String)> = match self.screen {
             Screen::Login => Some((None, "RustCord".into())),
+            Screen::Main if self.account_held() => Some((None, "RustCord".into())),
             Screen::Main if self.discover.is_some() => Some((Some("discover:".into()), crate::i18n::tr("Discover").into())),
             Screen::Main if crate::hibernate::active() => Some((None, crate::i18n::tr("Game Mode").into())),
             Screen::Main => match self.current_guild {
@@ -290,7 +295,7 @@ impl RustCord {
                     }
                 }
                 // (Game Mode shows one chat: nothing to go to.)
-                let main = self.screen == Screen::Main && !crate::hibernate::active();
+                let main = self.screen == Screen::Main && !crate::hibernate::active() && !self.account_held();
                 // Help and Inbox, left of the window buttons.
                 let mut open_inbox = None;
                 if main {
@@ -537,8 +542,11 @@ impl RustCord {
         // A Discover preview opened once it arrives, or left for elsewhere.
         self.discover_tick();
         // Notices sit above the channel list and chat, right of the server list.
-        let notice = self.voice_notice_shown();
-        self.voice_notice_ui(ctx);
+        let limited = self.limited_notice_ui(ctx);
+        let notice = limited || self.voice_notice_shown();
+        if !limited {
+            self.voice_notice_ui(ctx);
+        }
         let notice = (!notice && self.mic_notice_ui(ctx)) || notice;
         let notice = (!notice && self.safe_mode_notice_ui(ctx)) || notice;
         let notice = self.preview_bar(ctx) || notice;
@@ -1243,10 +1251,12 @@ fn gif_plays(awake: bool, by_itself: bool, pointed_at: bool) -> bool {
     awake && (by_itself || pointed_at)
 }
 
-/// A picture Discord was asked to send with all its frames (as a WebP).
+/// A picture Discord was asked to send with all its frames (as a WebP), or a USRBG banner:
+/// about half of those are GIFs, and their addresses don't say which.
 fn asks_for_frames(url: &str) -> bool {
     let address = url.split('#').next().unwrap_or(url);
-    address.split_once('?').is_some_and(|(_, query)| query.split('&').any(|q| q == "animated=true"))
+    let usrbg = address.strip_prefix("https://").and_then(|a| a.strip_prefix(rencord::plugins::usrbg::HOST));
+    address.split_once('?').is_some_and(|(_, query)| query.split('&').any(|q| q == "animated=true")) || usrbg.is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn anim_if(url: &str, play: bool) -> String {
@@ -1877,23 +1887,6 @@ pub fn text_emoji_width(ui: &Ui, text: &str, font: &FontId) -> f32 {
     ui.fonts(|f| text_emoji_layout(f, &chars, font, false, |_, _, _| {}))
 }
 
-/// A text field whose emoji show as pictures, as they do everywhere else in
-/// RustCord (a channel name's "📋", a role's "⭐"): the fonts have no emoji,
-/// so the layout leaves each one a gap a picture wide, and the pictures are
-/// painted over the gaps, as the message box does.
-/// `style` sets up the rest of the field.
-pub fn emoji_text_edit(ui: &mut Ui, text: &mut String, multiline: bool, font: FontId, color: Color32, style: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>) -> egui::text_edit::TextEditOutput {
-    let gap = (font.size * 1.25).round();
-    let mut layouter = |ui: &Ui, text: &str, wrap: f32| {
-        let job = emoji_gap_layout(ui, text, &font, color, gap, wrap);
-        ui.fonts(|f| f.layout_job(job))
-    };
-    let edit = style(if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text) });
-    let out = edit.font(font.clone()).text_color(color).layouter(&mut layouter).show(ui);
-    paint_emoji_gaps(ui, &out, gap);
-    out
-}
-
 /// Draws `widget` over what is already laid out, at `rect`, and leaves the
 /// layout as it is. ([`Ui::put`] moves it to just under the widget: with a
 /// button in the middle of a header, what comes next covers the rest of it.)
@@ -1926,81 +1919,6 @@ pub fn emoji_button(ui: &mut Ui, t: &Theme, id: egui::Id, size: f32) -> Response
     }
     paint_icon(ui.painter(), Rect::from_center_size(r.center(), vec2(20.0, 20.0)), icon::EMOJI, if resp.hovered() { t.header_primary } else { t.interactive_normal });
     resp
-}
-
-/// [`emoji_text_edit`] in a field's usual font and colour (egui's own).
-pub fn emoji_field(ui: &mut Ui, text: &mut String, multiline: bool, style: impl for<'a> FnOnce(egui::TextEdit<'a>) -> egui::TextEdit<'a>) -> egui::Response {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
-    emoji_text_edit(ui, text, multiline, font, color, style).response
-}
-
-/// Unicode emoji in field text: (first char, chars).
-fn field_emoji_spans(chars: &[char]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        match crate::emoji::emoji_len(chars, i) {
-            Some(n) => {
-                out.push((i, n));
-                i += n;
-            }
-            None => i += 1,
-        }
-    }
-    out
-}
-
-/// [`emoji_text_edit`]'s layout: the text, each emoji an invisible run after
-/// a gap of `gap`.
-fn emoji_gap_layout(ui: &Ui, text: &str, font: &FontId, color: Color32, gap: f32, wrap: f32) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap;
-    let normal = egui::TextFormat::simple(font.clone(), color);
-    let hidden = egui::TextFormat { font_id: FontId::proportional(1.0), color: Color32::TRANSPARENT, line_height: Some(ui.fonts(|f| f.row_height(font))), ..Default::default() };
-    let chars: Vec<char> = text.chars().collect();
-    let mut at = 0;
-    for (start, n) in field_emoji_spans(&chars) {
-        if at < start {
-            job.append(&chars[at..start].iter().collect::<String>(), 0.0, normal.clone());
-        }
-        job.append(&chars[start..start + n].iter().collect::<String>(), gap, hidden.clone());
-        at = start + n;
-    }
-    if at < chars.len() || job.sections.is_empty() {
-        job.append(&chars[at..].iter().collect::<String>(), 0.0, normal);
-    }
-    job
-}
-
-/// The emoji pictures over the gaps [`emoji_gap_layout`] left.
-fn paint_emoji_gaps(ui: &Ui, out: &egui::text_edit::TextEditOutput, gap: f32) {
-    let chars: Vec<char> = out.galley.text().chars().collect();
-    let spans = field_emoji_spans(&chars);
-    if spans.is_empty() {
-        return;
-    }
-    // Char index → (glyph x, row rect), in the galley's coordinates.
-    let mut glyphs: Vec<(f32, Rect)> = Vec::new();
-    for row in &out.galley.rows {
-        glyphs.extend(row.glyphs.iter().map(|g| (g.pos.x, row.rect)));
-        if row.ends_with_newline {
-            glyphs.push((row.rect.right(), row.rect));
-        }
-    }
-    let painter = ui.painter().with_clip_rect(out.text_clip_rect.intersect(ui.clip_rect()));
-    for (start, n) in spans {
-        let Some(&(x, row)) = glyphs.get(start) else { continue };
-        let size = gap - 2.0;
-        let r = Rect::from_min_size(out.galley_pos + vec2(x - gap + 1.0, row.center().y - size / 2.0), vec2(size, size));
-        if !painter.clip_rect().intersects(r) {
-            continue;
-        }
-        let url = crate::emoji::twemoji_url(&chars[start..start + n].iter().collect::<String>());
-        if let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), r.size()) {
-            painter.image(texture.id, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        }
-    }
 }
 
 /// `text` as `paint_text_emoji` draws it, cut with "…" to fit `max_w`
@@ -3257,11 +3175,21 @@ pub fn acronym(name: &str) -> String {
     }
 }
 
+/// Forgets what was typed in a field for passwords or codes: Ctrl + Z must
+/// not bring it back, there or in the next window with that field.
+pub(super) fn no_undo(ctx: &egui::Context, field: egui::Id) {
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, field) {
+        state.clear_undoer();
+        state.store(ctx, field);
+    }
+}
+
 /// Clicking off a dialog closes it: true when the mouse button went down
 /// outside `rect` this frame (on the dimmed app behind it), unless one of the
-/// dialog's own drop-downs is open (those reach outside it).
+/// dialog's own drop-downs is open (those reach outside it), or a window of
+/// `checks.rs` is over it.
 pub fn pressed_outside(ctx: &egui::Context, rect: Rect) -> bool {
-    !ctx.memory(|m| m.any_popup_open()) && ctx.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)))
+    !ctx.memory(|m| m.any_popup_open()) && !checks::in_front(ctx) && ctx.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)))
 }
 
 /// An on/off switch. Returns a response that is `changed()` when toggled.
@@ -3549,6 +3477,33 @@ mod name_gradient_tests {
         assert!(near(to_right_bottom(egui::pos2(0.0, 24.0), size), 0.5));
         // Halfway down a wide name, it runs a quarter to three quarters.
         assert!(near(to_right_bottom(egui::pos2(0.0, 12.0), size), 0.25));
+    }
+}
+
+#[cfg(test)]
+mod long_word_tests {
+    /// A word too long for a line, some way after an emoji: its lines begin where the text
+    /// does. They began left of it, which moved the whole chat to the left with them.
+    #[test]
+    fn a_long_word_after_an_emoji_starts_at_the_left_edge() {
+        use eframe::egui::{self, Color32, FontId};
+        let ctx = egui::Context::default();
+        crate::style::install_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let format = egui::TextFormat::simple(FontId::proportional(14.0), Color32::WHITE);
+        let text = format!(" Gather, craft and fight all night long! {} The end", "▬".repeat(60));
+        // (The space before it is where the line's first words and the emoji are.)
+        for before in [0.0, 100.0, 299.0] {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&text, before, format.clone());
+            job.wrap.max_width = 300.0;
+            let galley = ctx.fonts(|f| f.layout_job(job));
+            assert!(galley.rows.len() > 3);
+            for row in &galley.rows {
+                assert!(row.rect.left() >= 0.0 && row.rect.right() <= 300.5, "{before}: {:?} at {:?}", row.text(), row.rect);
+            }
+            assert_eq!(galley.rows.iter().map(|r| r.text()).collect::<String>(), text);
+        }
     }
 }
 

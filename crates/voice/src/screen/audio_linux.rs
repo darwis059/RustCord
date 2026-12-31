@@ -3,8 +3,8 @@
 // Copyright (c) 2026 Serein contributors. Licensed under MIT OR Apache-2.0; RustCord's
 // modifications are under the same terms. See crates/voice/NOTICE.md.
 //
-// RustCord changes: diagnostics removed; RustCord's own playback (ALSA through PipeWire or
-// PulseAudio, so its own process and binary) is what is left out; a stream that doesn't name
+// RustCord changes: diagnostics removed; RustCord's own playback (its own process, through
+// PulseAudio's protocol or ALSA) is what is left out; a stream that doesn't name
 // its process (native PipeWire players such as Spotify, and ALSA through PipeWire) is
 // identified by its client; libpulse is loaded when the capture starts instead of linked
 // (`pulse_linux.rs`); the capture can be stopped on its own, without the share; the share can
@@ -205,8 +205,8 @@ impl Drop for Worker {
 }
 
 /// Require an identifiable application, not a system/loopback stream that could contain the
-/// call. RustCord plays the call through ALSA, which PipeWire and PulseAudio list under
-/// RustCord's own process and binary.
+/// call. RustCord plays the call through PulseAudio's protocol, or ALSA where there is no
+/// such server; both are listed under RustCord's own process.
 #[derive(Clone)]
 struct OwnApplication {
     pid: u32,

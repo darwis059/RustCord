@@ -7,16 +7,23 @@ members = ["crates/discord", "crates/egui-d3d11", "crates/nowplaying", "crates/n
 default-members = ["crates/discord", "crates/egui-d3d11", "crates/nowplaying", "crates/rencord", "crates/voice", "apps/rustcord"]
 
 [workspace.package]
-version = "0.4.62"
+version = "0.4.65"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 # The oldest Rust that builds RustCord (wreq, the API connection in crates/discord).
 rust-version = "1.98"
 
+# Debug builds keep file names and line numbers for panics and logs, but not what a
+# debugger needs to show variables: that is most of what gets written and linked.
+# `CARGO_PROFILE_DEV_DEBUG=full cargo build` has it back.
+[profile.dev]
+debug = "line-tables-only"
+
 # Dependencies (egui, image and audio decoding, crypto) are optimised even in
 # debug builds, otherwise drawing, decoding and voice crawl.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.release]
 lto = "thin"
@@ -57,5 +64,7 @@ epaint = { path = "crates/vendor/epaint" }
 # silent, not what was left in the buffer (see process_input in
 # crates/vendor/cpal/src/host/wasapi/stream.rs; RustAudio/cpal#1376), and that
 # still opens the default speaker and microphone after a sound device was
-# unplugged (see DeviceNews there; RustAudio/cpal#1402).
+# unplugged (see DeviceNews there; RustAudio/cpal#1402); and with RustCord's
+# changes to its PulseAudio host (marked "RustCord" in
+# crates/vendor/cpal/src/host/pulseaudio).
 cpal = { path = "crates/vendor/cpal" }

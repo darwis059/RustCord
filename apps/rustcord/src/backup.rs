@@ -23,7 +23,7 @@ const FILES: [&str; 8] = ["prefs.json", "rencord.json", "voice.json", "open-fold
 const FOLDERS: [&str; 5] = ["themes", "background", "app-icon", "looks", "notification-sounds"];
 const KINDS: [&str; 15] = ["css", "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "mp3", "ogg", "wav", "flac", "m4a", "aac", "txt"];
 /// Preferences about this computer alone: they stay as they are here.
-const HERE: [&str; 3] = ["discord_links", "discord_links_before", "call_window"];
+const HERE: [&str; 4] = ["discord_links", "discord_links_before", "call_window", "ram_board"];
 /// Where a checked backup waits for the restart.
 const WAITING: &str = "restore";
 const NEWEST: u32 = 1;

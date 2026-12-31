@@ -70,6 +70,9 @@ jobs:
       - name: Test how PayPal's donations are counted
         run: node --no-warnings website/lib/paypal.test.mjs
 
+      - name: Test the RAM leaderboard
+        run: node --no-warnings website/lib/ram.test.mjs
+
       # A scheduled run that can't build waits for the next one instead of failing.
       - name: Build
         id: build

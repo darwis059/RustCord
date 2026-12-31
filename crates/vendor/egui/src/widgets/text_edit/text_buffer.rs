@@ -1,6 +1,7 @@
 use std::{borrow::Cow, ops::Range};
 
 use epaint::{
+    emoji::emoji_at,
     text::{
         cursor::{CCursor, PCursor},
         TAB_SIZE,
@@ -126,16 +127,20 @@ pub trait TextBuffer {
 
     fn delete_previous_char(&mut self, ccursor: CCursor) -> CCursor {
         if ccursor.index > 0 {
-            let max_ccursor = ccursor;
-            let min_ccursor = max_ccursor - 1;
-            self.delete_selected_ccursor_range([min_ccursor, max_ccursor])
+            // RustCord: an emoji of several characters goes whole.
+            let before = ccursor.index - 1;
+            let range = emoji_at(self.as_str(), before).unwrap_or(before..ccursor.index);
+            self.delete_selected_ccursor_range([CCursor::new(range.start), CCursor::new(range.end)])
         } else {
             ccursor
         }
     }
 
     fn delete_next_char(&mut self, ccursor: CCursor) -> CCursor {
-        self.delete_selected_ccursor_range([ccursor, ccursor + 1])
+        // RustCord: an emoji of several characters goes whole.
+        let at = ccursor.index;
+        let range = emoji_at(self.as_str(), at).unwrap_or(at..at + 1);
+        self.delete_selected_ccursor_range([CCursor::new(range.start), CCursor::new(range.end)])
     }
 
     fn delete_previous_word(&mut self, max_ccursor: CCursor) -> CCursor {

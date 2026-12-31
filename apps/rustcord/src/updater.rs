@@ -358,6 +358,14 @@ pub fn installed_exe() -> Option<&'static Path> {
     .as_deref()
 }
 
+/// Whether RustCordSetup put RustCord in `dir`: its uninstaller is there too.
+/// Cargo builds that one beside RustCord as well, but a copy built from source
+/// stays what it is, and the installed one stays the one Windows knows.
+#[cfg(windows)]
+fn installed_in(dir: &Path) -> bool {
+    dir.join(UNINSTALLER).exists() && !dir.join(".cargo-lock").exists()
+}
+
 /// Where this copy is installed, and so how a new version replaces it.
 #[derive(Clone, Debug, PartialEq)]
 enum Install {
@@ -388,7 +396,7 @@ impl Install {
             }
             exe.parent()?.to_path_buf()
         };
-        dir.join(UNINSTALLER).exists().then_some(Self::Windows(dir))
+        installed_in(&dir).then_some(Self::Windows(dir))
     }
 
     /// The program `install.sh` recorded, when it is the one running.
@@ -761,7 +769,7 @@ pub async fn newest_file(client: &reqwest::Client) -> Option<serde_json::Value> 
     let mut body = Vec::new();
     while let Some(part) = answer.chunk().await.ok()? {
         body.extend_from_slice(&part);
-        // (It's some 50 bytes, and at most 1.5 KB with a message.)
+        // (It's some 50 bytes, and at most 2 KB with a message.)
         if body.len() > 4096 {
             return None;
         }
@@ -1173,6 +1181,20 @@ mod tests {
         assert!(release_at("https://example.com/releases/tag/v9").is_none());
     }
     use super::{named_version, newer, previous, release_at, signed_by, update_message, work_dir, Status, UPDATE_KEY};
+
+    /// A copy in Cargo's own folder never replaces itself with a downloaded one.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_built_from_source_is_not_an_installed_one() {
+        let dir = std::env::temp_dir().join(format!("rustcord-installed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!super::installed_in(&dir));
+        std::fs::write(dir.join(super::UNINSTALLER), "").unwrap();
+        assert!(super::installed_in(&dir));
+        std::fs::write(dir.join(".cargo-lock"), "").unwrap();
+        assert!(!super::installed_in(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn going_back_is_to_the_full_release_before() {

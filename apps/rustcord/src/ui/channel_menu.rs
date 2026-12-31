@@ -5,7 +5,7 @@
 //! from its "channel-context" menu; Favorites, Pin Channel to Top, Move to…,
 //! Duplicate Channel and Hide Names 2026-12-14).
 
-use super::guild_menu::{draw_menu, item, level_label, mute_until_label, sub_path_id, Row, MUTE_TIMES};
+use super::guild_menu::{draw_menu, item, level_label, mute_until_label, sub_path_id, Row, MUTE_FOR_GOOD, MUTE_TIMES};
 use crate::app::RustCord;
 use crate::store::GuildNotify;
 use crate::style::icon;
@@ -375,8 +375,8 @@ impl RustCord {
         join_groups([read, list, notify, move_to, admin, copy])
     }
 
-    /// "Mute Channel ▸" with Discord's lengths, or "Unmute Channel" with
-    /// when the mute ends.
+    /// "Mute Channel ▸" with Discord's lengths (clicked itself: until you
+    /// turn it back on), or "Unmute Channel" with when the mute ends.
     pub(super) fn mute_row(&self, ch: Id, mute: &str, unmute: &str) -> Row<ChannelAct> {
         if let Some(end) = self.store.thread_mutes.get(&ch).filter(|_| self.store.thread_muted(ch)) {
             let sub = end.as_ref().and_then(|end| mute_until_label(end));
@@ -386,7 +386,7 @@ impl RustCord {
             Row::Item { glyph: None, label: crate::i18n::tr(unmute).into(), sub, act: ChannelAct::Unmute, danger: false, enabled: true }
         } else {
             let times = MUTE_TIMES.iter().map(|(s, l)| item(None, crate::i18n::tr(l), ChannelAct::Mute(*s))).collect();
-            Row::Sub { glyph: None, label: crate::i18n::tr(mute).into(), sub: None, rows: times }
+            Row::SubAct { label: crate::i18n::tr(mute).into(), act: ChannelAct::Mute(MUTE_FOR_GOOD), rows: times }
         }
     }
 

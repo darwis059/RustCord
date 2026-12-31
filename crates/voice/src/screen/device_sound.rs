@@ -121,7 +121,7 @@ fn open(id: u64, share: &Share, used: &crate::call_microphone::Input) -> Result<
     }
     share.lost.store(false, Ordering::Release);
     let config = config(&input)?;
-    let stream_config = crate::audio::input_stream_config(&config);
+    let stream_config = crate::audio::input_stream_config(&input, &config);
     let capture = Capture {
         left: crate::mic::Resampler::new(config.sample_rate()),
         right: crate::mic::Resampler::new(config.sample_rate()),
@@ -159,7 +159,11 @@ fn config(input: &cpal::Device) -> Result<cpal::SupportedStreamConfig, &'static 
 
 /// The sound input of camera `id`.
 fn input_of(host: &cpal::Host, id: u64) -> Option<cpal::Device> {
-    let inputs: Vec<cpal::Device> = host.input_devices().ok()?.take(64).collect();
+    let mut inputs: Vec<cpal::Device> = host.input_devices().ok()?.take(64).collect();
+    if cfg!(target_os = "linux") {
+        // (PulseAudio's "Monitor of …" is what a speaker plays, the call included.)
+        inputs.retain(|input| input.id().is_ok_and(|id| !id.to_string().ends_with(".monitor")));
+    }
     #[cfg(target_os = "windows")]
     if let Some(device) = super::camera::container(id) {
         let same = |input: &&cpal::Device| {

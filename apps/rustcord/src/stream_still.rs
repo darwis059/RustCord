@@ -27,13 +27,24 @@ pub async fn send(http: Http, key: String, stream: Weak<voice::StreamHandle>, wa
         let mut wait = AGAIN;
         if wanted.load(Ordering::Relaxed) {
             if let Some(still) = look(&stream, &wanted).await {
-                match http.stream_still(&key, &still).await {
-                    Ok(()) => wait = EVERY,
-                    Err(e) => log::warn!("go live: the preview picture wasn't taken: {e:#}"),
+                tokio::select! {
+                    sent = http.stream_still(&key, &still) => match sent {
+                        Ok(()) => wait = EVERY,
+                        Err(e) => log::warn!("go live: the preview picture wasn't taken: {e:#}"),
+                    },
+                    // (It may wait for its turn: a request to Discord can be held for minutes.)
+                    () = unwanted(&stream, &wanted) => {}
                 }
             }
         }
         tokio::time::sleep(wait).await;
+    }
+}
+
+/// Until the stream ends or `wanted` is switched off.
+async fn unwanted<T>(stream: &Weak<T>, wanted: &AtomicBool) {
+    while wanted.load(Ordering::Relaxed) && stream.strong_count() > 0 {
+        tokio::time::sleep(LOOK).await;
     }
 }
 
@@ -91,6 +102,18 @@ mod tests {
         assert_eq!(still_size([1280, 360]), [512, 144]);
         assert_eq!(still_size([256, 144]), [512, 288], "a small one is made larger, as Discord's");
         assert_eq!(still_size([100_000, 1]), [512, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_picture_on_its_way_is_dropped_once_it_is_not_wanted() {
+        let (stream, wanted) = (Arc::new(()), AtomicBool::new(true));
+        let weak = Arc::downgrade(&stream);
+        assert!(tokio::time::timeout(LOOK + LOOK / 2, unwanted(&weak, &wanted)).await.is_err());
+        wanted.store(false, Ordering::Relaxed);
+        unwanted(&weak, &wanted).await;
+        wanted.store(true, Ordering::Relaxed);
+        drop(stream);
+        unwanted(&weak, &wanted).await;
     }
 
     #[test]

@@ -774,6 +774,9 @@ fn a_mention_written_out_goes_whole() {
 fn keep_caret_off_atoms(ui: &Ui, id: egui::Id, out: &mut egui::text_edit::TextEditOutput, text: &str, picked: &[crate::features::PickedMention], before: Option<usize>) {
     let Some(r) = out.state.cursor.char_range() else { return };
     let was = (r.primary.index, r.secondary.index);
+    // (Only keys go by direction. A drag would jump between a pill's two
+    // sides, as `before` is where the last frame left the caret.)
+    let before = before.filter(|_| !ui.input(|i| i.pointer.primary_down()));
     let to = off_atoms(was, &keyboard_atoms(text, picked), before);
     if to == was {
         return;
@@ -860,22 +863,18 @@ fn subtext_only_at_line_starts_outside_code() {
     assert_eq!(subtext_runs("é -# x\n-# 🎵\na\n```\n-# b\n```\n-# "), [7..12, 27..30]);
 }
 
-/// Message-box layout: normal text; for each emoji an invisible run one
-/// picture wide (the picture is painted on top by [`paint_composer_emoji`]);
-/// and each mention pill in its colour, with room for its padding (its
-/// background is painted by [`paint_composer_pills`]). Pills are drawn here
-/// even when `color` is transparent for typing effects: nobody types one.
+/// Message-box layout: normal text; each emoji as one character as wide as
+/// its picture (painted on top by [`paint_composer_emoji`]), so the caret and
+/// a selection go around it; and each mention pill in its colour, with room
+/// for its padding (its background is painted by [`paint_composer_pills`]).
+/// Pills are drawn here even when `color` is transparent for typing effects:
+/// nobody types one.
 fn composer_layout(ui: &Ui, t: &crate::style::Theme, text: &str, picked: &[crate::features::PickedMention], font: FontId, color: Color32, wrap: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
     let normal = egui::TextFormat::simple(font.clone(), color);
     let row_h = ui.fonts(|f| f.row_height(&font));
-    let hidden = egui::TextFormat {
-        font_id: FontId::proportional(1.0),
-        color: Color32::TRANSPARENT,
-        line_height: Some(row_h),
-        ..Default::default()
-    };
+    let picture = egui::TextFormat { line_height: Some(row_h), picture: COMPOSER_EMOJI, ..egui::TextFormat::simple(font.clone(), Color32::TRANSPARENT) };
     let chars: Vec<char> = text.chars().collect();
     let emoji = composer_emoji_spans(text);
     let pills = composer_pills(text, picked, &emoji);
@@ -898,8 +897,7 @@ fn composer_layout(ui: &Ui, t: &crate::style::Theme, text: &str, picked: &[crate
         }
         let run: String = chars[i..end].iter().collect();
         if emoji.iter().any(|&(s, _, _)| s == i) {
-            // The gap goes before the (invisible) characters.
-            job.append(&run, COMPOSER_EMOJI + pad(i), hidden.clone());
+            job.append(&run, pad(i), picture.clone());
         } else if let Some(&(_, _, c)) = pills.iter().find(|&&(s, n, _)| s <= i && i < s + n) {
             let format = egui::TextFormat { font_id: crate::style::medium(font.size), color: pill_colors(t, c).0, line_height: Some(row_h), ..Default::default() };
             job.append(&run, pad(i), format);
@@ -1010,7 +1008,7 @@ fn paint_misspellings(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &str
     }
 }
 
-/// Paint the emoji pictures over the gaps [`composer_layout`] left.
+/// Paint the emoji pictures over the room [`composer_layout`] left.
 /// `shift`: how far the character at an index is moved right now (typing effects).
 fn paint_composer_emoji(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &str, shift: &dyn Fn(usize) -> egui::Vec2) {
     let spans = composer_emoji_spans(text);
@@ -1031,7 +1029,7 @@ fn paint_composer_emoji(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &s
     for (start, _, url) in spans {
         let Some(&(x, row)) = glyphs.get(start) else { continue };
         let size = COMPOSER_EMOJI - 2.0;
-        let r = Rect::from_min_size(out.galley_pos + vec2(x - COMPOSER_EMOJI + 1.0, row.center().y - size / 2.0) + shift(start), vec2(size, size));
+        let r = Rect::from_min_size(out.galley_pos + vec2(x + 1.0, row.center().y - size / 2.0) + shift(start), vec2(size, size));
         if !painter.clip_rect().intersects(r) {
             continue;
         }
@@ -6682,27 +6680,27 @@ impl RustCord {
             let lh = (base * 9.0 / 7.0).round();
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                self.render_blocks(ui, m, text, base, Some(lh), None, color, forced, actions);
+                self.render_blocks(&self.theme, ui, m, text, base, Some(lh), None, color, forced, actions);
             });
         } else {
-            self.render_blocks(ui, m, text, base, None, None, color, forced, actions);
+            self.render_blocks(&self.theme, ui, m, text, base, None, None, color, forced, actions);
         }
     }
 
     /// A profile bio as Discord sets it: 14 px text on 18 px lines, with its
-    /// emoji at 1.375 em (19.25 px; a line holding one grows to fit it).
-    pub(crate) fn render_bio(&self, ui: &mut Ui, m: &Message, text: &str, color: Color32, actions: &mut Vec<UiAction>) {
+    /// emoji at 1.375 em (19.25 px; a line holding one grows to fit it), in the colours of
+    /// its card's theme `t`.
+    pub(crate) fn render_bio(&self, t: &crate::style::Theme, ui: &mut Ui, m: &Message, text: &str, actions: &mut Vec<UiAction>) {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            self.render_blocks(ui, m, text, 14.0, Some(18.0), Some(19.25), color, false, actions);
+            self.render_blocks(t, ui, m, text, 14.0, Some(18.0), Some(19.25), t.text_normal, false, actions);
         });
     }
 
     /// [`Self::render_markdown_with`]'s blocks; `lh` is the fixed line height
     /// of small text.
     #[allow(clippy::too_many_arguments)]
-    fn render_blocks(&self, ui: &mut Ui, m: &Message, text: &str, base: f32, lh: Option<f32>, emoji: Option<f32>, color: Color32, forced: bool, actions: &mut Vec<UiAction>) {
-        let t = &self.theme;
+    fn render_blocks(&self, t: &crate::style::Theme, ui: &mut Ui, m: &Message, text: &str, base: f32, lh: Option<f32>, emoji: Option<f32>, color: Color32, forced: bool, actions: &mut Vec<UiAction>) {
         let cached = self.parsed(m, text);
         // FakeNitro: its links drawn as the emoji (kept until the end, for
         // their tooltips). Its view is laid over a copy of the cached blocks,
@@ -6740,7 +6738,7 @@ impl RustCord {
                 self.edited_suffix.set(true);
             }
             if !is_quote(Some(block)) {
-                self.render_block(ui, m, block, block_index, render_key, first_block, base, emoji_size, lh, color, forced, actions);
+                self.render_block(t, ui, m, block, block_index, render_key, first_block, base, emoji_size, lh, color, forced, actions);
                 continue;
             }
             // Discord's quote: one 4 px bar (rgb 108,108,118, round ends) down
@@ -6759,7 +6757,7 @@ impl RustCord {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let (bar, _) = ui.allocate_exact_size(vec2(4.0, line), Sense::hover());
                 ui.add_space(12.0);
-                let mut draw = |ui: &mut Ui| self.render_block(ui, m, block, block_index, render_key, quote_first, base, emoji_size, lh, quote_color, forced, actions);
+                let mut draw = |ui: &mut Ui| self.render_block(t, ui, m, block, block_index, render_key, quote_first, base, emoji_size, lh, quote_color, forced, actions);
                 if text && !blank {
                     draw(ui);
                 } else if !blank {
@@ -6785,8 +6783,7 @@ impl RustCord {
     /// One line or code block of a message (what's round a quote's is drawn
     /// by [`Self::render_blocks`]); `first`: the first of the message or quote.
     #[allow(clippy::too_many_arguments)]
-    fn render_block(&self, ui: &mut Ui, m: &Message, block: &Block, block_index: usize, render_key: u64, first_block: bool, base: f32, emoji_size: f32, lh: Option<f32>, color: Color32, forced: bool, actions: &mut Vec<UiAction>) {
-        let t = &self.theme;
+    fn render_block(&self, t: &crate::style::Theme, ui: &mut Ui, m: &Message, block: &Block, block_index: usize, render_key: u64, first_block: bool, base: f32, emoji_size: f32, lh: Option<f32>, color: Color32, forced: bool, actions: &mut Vec<UiAction>) {
         match block {
             Block::Code { code, lang, spoiler, .. } => {
                 // In a spoiler you haven't opened: covered, as large as it is.
@@ -6896,12 +6893,12 @@ impl RustCord {
                                     ui.painter().rect_filled(Rect::from_center_size(mc, vec2(4.6, 4.6)), 0.0, color);
                                 }
                             }
-                            self.inline_row(ui, m, block_index, render_key, inlines, size, emoji_size, lh, color, forced, heading, actions);
+                            self.inline_row(t, ui, m, block_index, render_key, inlines, size, emoji_size, lh, color, forced, heading, actions);
                         });
                         // Discord: 22 px lines, 26 px apart.
                         ui.add_space(if lh.is_some() { 4.0 } else { 1.0 });
                     }
-                    _ => self.inline_row(ui, m, block_index, render_key, inlines, size, emoji_size, lh, color, forced, heading, actions),
+                    _ => self.inline_row(t, ui, m, block_index, render_key, inlines, size, emoji_size, lh, color, forced, heading, actions),
                 }
                 if heading {
                     ui.add_space(6.0);
@@ -7017,6 +7014,7 @@ impl RustCord {
     #[allow(clippy::too_many_arguments)]
     fn inline_row(
         &self,
+        t: &crate::style::Theme,
         ui: &mut Ui,
         m: &Message,
         block_index: usize,
@@ -7030,7 +7028,6 @@ impl RustCord {
         heading: bool,
         actions: &mut Vec<UiAction>,
     ) {
-        let t = &self.theme;
         let row = ui.horizontal_wrapped(|ui| {
             // Lines 22 px apart at Discord's 16 px (its 1.375 line height).
             ui.spacing_mut().item_spacing = vec2(0.0, if lh.is_some() { 0.0 } else if size >= text_px() { 3.0 } else { 2.0 });
@@ -7617,7 +7614,7 @@ impl RustCord {
                     let plugin_buttons: Vec<_> = plugin_buttons.iter().copied().filter(|_| fits(true)).collect();
                     let w = (ui.available_width() - (buttons * 40.0 + 12.0) - mic_room).max(60.0);
                     // Emoji show as pictures while you type, like Discord: the
-                    // layouter leaves a gap for each and the images go on top.
+                    // layouter leaves room for each and the images go on top.
                     // (With typing effects the letters are laid out invisible and
                     // painted below, moved and coloured.)
                     let mut fx_style = super::typing_fx::Style::from_prefs(&self.prefs);

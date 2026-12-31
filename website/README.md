@@ -12,11 +12,12 @@ lib/github.js        reads releases and stars from GitHub (used by the build and
 lib/donations.js     reads the donations from Buy Me a Coffee (used by the build and a Function)
 lib/paypal.js        counts the donations through PayPal (used by the Functions)
 lib/discord.js       connects a donor's Discord account and gives them the role (the same)
-schema.sql           the database those are in (Cloudflare D1)
+lib/ram.js           the RAM leaderboard in RustCord's settings (used by a Function)
+schema.sql           the database those three are in (Cloudflare D1)
 lib/team-message.js  checks the RustCord team's message (used by the build)
 donations.json       the donation goal, and donations whose names stay off the site
 functions/           /download/<os>, /api/releases, /api/stars, /api/donations, /api/paypal,
-                     /api/discord
+                     /api/discord, /api/ram
 ```
 
 The home, download and donate pages come in 11 languages (English at `/`, the others under
@@ -46,10 +47,11 @@ message. A running RustCord that looks for updates reads it every 5 minutes, so 
 file (those don't count towards the Functions' daily limit), keep its two keys, `stable` and
 `beta`, and keep it under 4 KB, which is all RustCord reads.
 
-A message is written, signed and sent from the maintainer's RustCord, which starts the Website
-workflow with it. The build publishes it only if the signature is right (`lib/team-message.js`;
-`node lib/team-message.test.mjs` tests that), keeps it in later builds by reading it back from
-the live site, and drops it once it has ended.
+A message, and the invite its "Join Server" button opens, if it has one, is written, signed and
+sent from the maintainer's RustCord, which starts the Website workflow with it. The build
+publishes it only if the signatures are right (`lib/team-message.js`; `node
+lib/team-message.test.mjs` tests that), keeps it in later builds by reading it back from the live
+site, and drops it once it has ended.
 
 The home page's changelog shows the newest four releases (a beta drops out once its full
 release is out): a sentence from each one's notes and the headings of its lists of changes.
@@ -137,6 +139,33 @@ or gives them the role if they are in it already. A payment without a code count
   at once after a run of the workflow.
 
 `node --no-warnings lib/paypal.test.mjs` tests PayPal and Discord.
+
+## The RAM leaderboard
+
+Settings → RAM Leaderboard in RustCord shows who runs it with the least memory, one list per
+system. Nobody is on it who didn't join there. It uses the Discord application above.
+
+- `POST /api/ram/join` puts somebody on it. RustCord asks Discord to confirm the account to the
+  application (scope `identify`) and passes Discord's code on with a random secret of its own. The
+  name and the picture come from Discord, so nobody can choose what shows, and the site hands
+  Discord's permission back at once. Only the secret's SHA-256 is kept.
+- `POST /api/ram` brings an average with that secret, a few times a day at most. One within 50
+  minutes of the last changes nothing.
+- `POST /api/ram/leave` deletes the row.
+- `GET /api/ram` is the list: the best 100 of each system with when their average came, and how
+  many people use each whole number of megabytes, from which everybody else's RustCord works out
+  their place. Who is below 10 MB comes apart (`low`) and only shows under "Any number". It's made
+  at most every ten minutes and kept in one row, and Cloudflare keeps the answer for five.
+- IDs, hashes and numbers each have to match exactly, only small JSON posts are read, a name
+  that is an address or an advert stays off it, and an account has to be 30 days old. RustCord
+  checks what comes back once more.
+- The averages come from people's own computers, so somebody who changes RustCord's code can send
+  a wrong one. To take an account off the list, which keeps working after they join again: `npx
+  wrangler d1 execute rustcord-donations --remote --command "INSERT INTO ram_hidden VALUES
+  ('<their user ID>')"`. It's gone within a quarter of an hour.
+- Somebody who doesn't send an average for 14 days is off the list, and deleted after 30.
+
+`node --no-warnings lib/ram.test.mjs` tests it.
 
 ## Run it locally
 

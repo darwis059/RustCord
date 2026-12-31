@@ -29,8 +29,10 @@ pub(super) const MUTE_TIMES: [(i64, &str); 6] = [
     (10800, "For 3 Hours"),
     (28800, "For 8 Hours"),
     (86400, "For 24 Hours"),
-    (-1, "Until I turn it back on"),
+    (MUTE_FOR_GOOD, "Until I turn it back on"),
 ];
+/// The last of them: what a click on "Mute …" itself does, too.
+pub(super) const MUTE_FOR_GOOD: i64 = -1;
 
 /// Security Actions' pause lengths (hours).
 const PAUSE_HOURS: [u32; 6] = [1, 2, 4, 6, 12, 24];
@@ -126,6 +128,9 @@ pub(super) enum Row<A = GuildAct> {
     Check { glyph: Option<&'static str>, label: String, on: bool, act: A },
     Radio { label: String, sub: Option<String>, on: bool, act: A },
     Sub { glyph: Option<&'static str>, label: String, sub: Option<String>, rows: Vec<Row<A>> },
+    /// A submenu whose row does something itself when clicked ("Mute Server ▸":
+    /// until you turn it back on), as in Discord.
+    SubAct { label: String, act: A, rows: Vec<Row<A>> },
     /// A group's heading (Discord's menu group label: 14 px medium, muted).
     Label(String),
     /// Discord's menu search control: what's typed is kept under `id` (see
@@ -378,7 +383,7 @@ impl RustCord {
             let sub = n.mute_until.as_deref().and_then(mute_until_label);
             rows.push(Row::Item { glyph: None, label: "Unmute Server".into(), sub, act: GuildAct::Unmute, danger: false, enabled: true });
         } else {
-            rows.push(Row::Sub { glyph: None, label: "Mute Server".into(), sub: None, rows: MUTE_TIMES.iter().map(|(s, l)| item(None, l, GuildAct::Mute(*s))).collect() });
+            rows.push(Row::SubAct { label: "Mute Server".into(), act: GuildAct::Mute(MUTE_FOR_GOOD), rows: MUTE_TIMES.iter().map(|(s, l)| item(None, l, GuildAct::Mute(*s))).collect() });
         }
         rows.push(Row::Sub { glyph: None, label: "Notification Settings".into(), sub: Some(level_label(level).into()), rows: notify_rows(&n, level) });
         rows.push(item(None, "Notification Sound…", GuildAct::Sound));
@@ -1382,11 +1387,16 @@ pub(super) fn draw_menu_at<A: Copy>(ctx: &egui::Context, t: &Theme, id: egui::Id
                             *picked = Some(*act);
                         }
                     }
-                    Row::Sub { glyph, label, sub, .. } => {
-                        let resp = match sub {
-                            Some(s) => sub_row(ui, t, *glyph, label, s, Some(icon::CHEVRON), true),
-                            None => super::ctx_row(ui, t, *glyph, label, Some(icon::CHEVRON), false, true),
+                    Row::Sub { .. } | Row::SubAct { .. } => {
+                        let resp = match row {
+                            Row::Sub { glyph, label, sub: Some(s), .. } => sub_row(ui, t, *glyph, label, s, Some(icon::CHEVRON), true),
+                            Row::Sub { glyph, label, .. } => super::ctx_row(ui, t, *glyph, label, Some(icon::CHEVRON), false, true),
+                            Row::SubAct { label, .. } => super::ctx_row(ui, t, None, label, Some(icon::CHEVRON), false, true),
+                            _ => continue,
                         };
+                        if let (true, Row::SubAct { act, .. }) = (resp.clicked(), row) {
+                            *picked = Some(*act);
+                        }
                         if resp.hovered() {
                             hovered_row = Some(i);
                         }
@@ -1405,7 +1415,7 @@ pub(super) fn draw_menu_at<A: Copy>(ctx: &egui::Context, t: &Theme, id: egui::Id
     ctx.move_to_top(area.response.layer_id);
     // Hovering a row opens its submenu (or closes a deeper one).
     if let Some(i) = hovered_row {
-        let is_sub = matches!(rows.get(i), Some(Row::Sub { .. }));
+        let is_sub = matches!(rows.get(i), Some(Row::Sub { .. } | Row::SubAct { .. }));
         if path.get(level) != Some(&i) || !is_sub {
             path.truncate(level);
             if is_sub {
@@ -1416,7 +1426,7 @@ pub(super) fn draw_menu_at<A: Copy>(ctx: &egui::Context, t: &Theme, id: egui::Id
         }
     }
     if let Some((i, row_rect)) = open_sub {
-        if let Some(Row::Sub { rows: sub, .. }) = rows.get(i) {
+        if let Some(Row::Sub { rows: sub, .. } | Row::SubAct { rows: sub, .. }) = rows.get(i) {
             // Beside the row, flipped to the left when there's no room.
             let screen = ctx.screen_rect();
             let w = menu_width(ctx, sub) + 16.0;
@@ -1439,7 +1449,7 @@ fn menu_width<A>(ctx: &egui::Context, rows: &[Row<A>]) -> f32 {
         .map(|r| match r {
             Row::Item { glyph, label, sub, .. } => text(label).max(second(sub)) + icon(glyph),
             Row::Check { glyph, label, .. } | Row::Sub { glyph, label, .. } => text(label) + 28.0 + icon(glyph),
-            Row::Radio { label, .. } => text(label) + 28.0,
+            Row::Radio { label, .. } | Row::SubAct { label, .. } => text(label) + 28.0,
             Row::Key { label, keys, .. } => text(label) + 24.0 + ctx.fonts(|f| f.layout_no_wrap(keys.clone(), FontId::proportional(12.0), Color32::WHITE).size().x),
             Row::Label(label) => text(label),
             Row::Command { image, label, .. } => text(label) + 28.0 + if image.is_some() { 28.0 } else { 0.0 },

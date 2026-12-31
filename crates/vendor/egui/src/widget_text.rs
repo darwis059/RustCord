@@ -401,6 +401,7 @@ impl RichText {
                 underline,
                 strikethrough,
                 valign,
+                ..Default::default()
             },
         )
     }

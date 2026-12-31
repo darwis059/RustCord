@@ -23,3 +23,29 @@ CREATE TABLE IF NOT EXISTS donors (
   started INTEGER NOT NULL,    -- Unix time
   role    TEXT                 -- once they donated: 'given', or why Discord refused
 );
+
+-- The RAM leaderboard (lib/ram.js): the people who joined it in RustCord's settings.
+CREATE TABLE IF NOT EXISTS ram (
+  discord  TEXT    NOT NULL, -- the account's ID
+  system   TEXT    NOT NULL, -- windows, macos or linux; each has its own list
+  name     TEXT    NOT NULL, -- the account's name on Discord; empty for one that isn't shown
+  picture  TEXT,             -- its picture's hash there
+  secret   TEXT    NOT NULL UNIQUE, -- SHA-256 of what their RustCord reports with
+  mb       REAL,             -- its average memory; none until the first report
+  reported INTEGER,          -- when that came (Unix time)
+  joined   INTEGER NOT NULL, -- when they joined
+  checked  INTEGER NOT NULL, -- when the name and the picture came from Discord
+  PRIMARY KEY (discord, system)
+);
+
+-- Accounts the RustCord team took off the leaderboard. They can join it, but nobody sees them.
+CREATE TABLE IF NOT EXISTS ram_hidden (
+  discord TEXT PRIMARY KEY
+);
+
+-- The leaderboard as everybody gets it.
+CREATE TABLE IF NOT EXISTS ram_list (
+  id   INTEGER PRIMARY KEY CHECK (id = 1),
+  made INTEGER NOT NULL, -- Unix time; 0 when somebody has left since
+  body TEXT    NOT NULL  -- JSON
+);

@@ -132,6 +132,15 @@ fn connection_lost(reason: &str) -> bool {
     LOST.iter().any(|r| reason.contains(r))
 }
 
+/// Why a stream ended, said the way a person reads it.
+fn explain_stream(reason: &str) -> String {
+    if reason.contains("did not negotiate encrypted") || reason.contains("encryption downgrade") {
+        crate::i18n::tr("this stream isn't end-to-end encrypted, and RustCord only joins encrypted ones.").into()
+    } else {
+        reason.to_string()
+    }
+}
+
 /// Your own Go Live.
 pub struct GoLive {
     pub key: String,
@@ -210,9 +219,24 @@ pub struct Watching {
     pub cover: bool,
     /// Where a zoomed picture was dragged to (from its centre, in points).
     pub pan: egui::Vec2,
+    /// The app's last frame that drew it, and its largest picture there in pixels.
+    shown: (u64, u32),
 }
 
 impl Watching {
+    /// It is on screen in a tile of `size` points. The one who streams hears how large
+    /// that is, as from Discord's own client.
+    fn shown_at(&mut self, ctx: &egui::Context, size: egui::Vec2) {
+        let frame = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        let size = size * ctx.pixels_per_point() * self.zoom;
+        let pixels = (size.x * size.y) as u32;
+        let largest = if self.shown.0 == frame { self.shown.1.max(pixels) } else { pixels };
+        self.shown = (frame, largest);
+        if let Some(handle) = &self.handle {
+            handle.shown_at(largest);
+        }
+    }
+
     /// What its audio plays at: its volume, or nothing while muted.
     fn playback_volume(&self) -> f32 {
         if self.muted {
@@ -1034,6 +1058,7 @@ impl RustCord {
             zoom: 1.0,
             cover: false,
             pan: egui::Vec2::ZERO,
+            shown: (0, 0),
         });
         if !multiple {
             self.focus_stream(Some(streamer));
@@ -1324,10 +1349,10 @@ impl RustCord {
                 }
                 if mine {
                     self.stop_go_live();
-                    self.toast(crate::i18n::trf("Your stream stopped: {reason}", &[("reason", &r)]), true);
+                    self.toast(crate::i18n::trf("Your stream stopped: {reason}", &[("reason", &explain_stream(&r))]), true);
                 } else if let Some(streamer) = watched {
                     self.stop_watch(streamer);
-                    self.toast(crate::i18n::trf("Stopped watching: {reason}", &[("reason", &r)]), true);
+                    self.toast(crate::i18n::trf("Stopped watching: {reason}", &[("reason", &explain_stream(&r))]), true);
                 }
             }
         }
@@ -1381,6 +1406,9 @@ impl RustCord {
                 Some(v) if v.channel == channel => self.ctx.request_repaint_after(Duration::from_millis(250)),
                 _ => self.golive_ui.pending_watch = None,
             }
+        }
+        if self.go_live.as_ref().and_then(|g| g.handle.as_ref()).is_some_and(|h| h.lost_sound()) {
+            self.toast(crate::i18n::tr("Your stream has no sound: RustCord couldn't record what this PC plays. Restarting the PC may help."), true);
         }
         if self.go_live.is_some() || !self.watching.is_empty() {
             self.ctx.request_repaint_after(Duration::from_millis(500));
@@ -1466,6 +1494,13 @@ impl RustCord {
     }
 
     // ---- UI ---------------------------------------------------------------------------
+
+    /// `streamer`'s stream, if you watch it, is on screen in a tile of `size` points.
+    pub fn stream_shown_at(&mut self, ctx: &egui::Context, streamer: Id, size: egui::Vec2) {
+        if let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) {
+            w.shown_at(ctx, size);
+        }
+    }
 
     /// Your picture on your own tile while you're live (else None).
     pub fn own_stream_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
@@ -1571,6 +1606,7 @@ impl RustCord {
         pan = clamp_pan(rect, size.0 as f32, size.1 as f32, cover, zoom, pan);
         if let Some(w) = self.watching.iter_mut().find(|w| w.streamer == streamer) {
             (w.zoom, w.pan) = (zoom, pan);
+            w.shown_at(&ctx, rect.size());
         }
         let hovered = eframe::pointer_over(ui, rect);
         let p = ui.painter_at(rect.expand(3.0));
@@ -1692,18 +1728,16 @@ impl RustCord {
         self.voice_ui.changed();
     }
 
-    /// Whether Share Your Screen lists the streams you watch (Discord's "Stop
-    /// Watching — name"): whenever there are any. (The call's red button stays
+    /// Whether Share Your Screen opens a menu, as in Discord: while you are live (Change
+    /// Windows, Stream Quality, Share Stream Audio, Stop Streaming) and while you watch
+    /// streams (a "Stop Watching — name" for each). (The call's red button stays
     /// Disconnect while you watch, as in Discord.)
-    pub fn offers_stop_watching(&self) -> bool {
-        !self.watching.is_empty()
+    pub fn offers_stream_menu(&self) -> bool {
+        self.go_live.is_some() || !self.watching.is_empty()
     }
 
-    /// Those rows: each stream you watch, with whose it is.
+    /// That menu's rows for the streams you watch, each with whose it is.
     pub fn stop_watching_rows(&self) -> Vec<(Id, String)> {
-        if !self.offers_stop_watching() {
-            return Vec::new();
-        }
         self.watching
             .iter()
             .map(|w| {
@@ -1766,6 +1800,7 @@ impl RustCord {
             PipCorner::BottomLeft => pos2(left, bottom),
             PipCorner::BottomRight => pos2(right, bottom),
         };
+        self.stream_shown_at(ctx, streamer, pip);
         let at = corner + self.golive_ui.pip_drag.unwrap_or(egui::Vec2::ZERO);
         let gid = self.store.channels.get(&channel).and_then(|c| c.guild_id);
         let name = self.store.nick_in(gid, Some(channel), streamer).or_else(|| self.store.users.get(&streamer).map(|u| u.display_name().to_string())).unwrap_or_default();
@@ -1838,6 +1873,7 @@ impl RustCord {
         let Some(w) = self.watching.iter().find(|w| w.streamer == streamer) else { return };
         let (tex, size, mut zoom, cover, mut pan) = (w.frame.drawn(ctx), w.size, w.zoom, w.cover, w.pan);
         let screen = ctx.screen_rect();
+        self.stream_shown_at(ctx, streamer, screen.size());
         // Esc closes an open menu first.
         let menu_open = self.voice_menu_open(crate::ui::voice_menu::VoiceMenuKind::Stream(streamer));
         let mut leave = !menu_open && ctx.input(|i| i.key_pressed(egui::Key::Escape));

@@ -1,8 +1,11 @@
 //! Text cursor changes/interaction, without modifying the text.
 
-use epaint::text::{
-    cursor::{CCursor, Cursor},
-    Galley,
+use epaint::{
+    emoji::emoji_at,
+    text::{
+        cursor::{CCursor, Cursor},
+        Galley,
+    },
 };
 
 use crate::{epaint, NumExt, Pos2, Rect, Response, Ui};
@@ -183,11 +186,24 @@ pub fn select_word_at(text: &str, ccursor: CCursor) -> CCursorRange {
     let end = (at + 1..chars.len()).find(|i| !same(*i));
     CCursorRange::two(
         CCursor {
-            index: start,
+            index: before_emoji(text, start),
             prefer_next_row: true,
         },
-        CCursor::new(end.unwrap_or(chars.len())),
+        CCursor::new(behind_emoji(text, end.unwrap_or(chars.len()))),
     )
+}
+
+/// `index`, or the start of the emoji it is in the middle of. (RustCord: some
+/// begin with punctuation, "‼️" and "#️⃣", where a word would end.)
+fn before_emoji(text: &str, index: usize) -> usize {
+    emoji_at(text, index).map_or(index, |emoji| emoji.start)
+}
+
+/// `index`, or the end of the emoji it is in the middle of.
+fn behind_emoji(text: &str, index: usize) -> usize {
+    emoji_at(text, index)
+        .filter(|emoji| emoji.start < index)
+        .map_or(index, |emoji| emoji.end)
 }
 
 fn select_line_at(text: &str, ccursor: CCursor) -> CCursorRange {
@@ -228,7 +244,7 @@ fn select_line_at(text: &str, ccursor: CCursor) -> CCursorRange {
 pub fn ccursor_next_word(text: &str, ccursor: CCursor) -> CCursor {
     let rest = &text[byte_index_from_char_index(text, ccursor.index)..];
     CCursor {
-        index: ccursor.index + word_step(rest.chars()),
+        index: behind_emoji(text, ccursor.index + word_step(rest.chars())),
         prefer_next_row: false,
     }
 }
@@ -243,7 +259,7 @@ fn ccursor_next_line(text: &str, ccursor: CCursor) -> CCursor {
 pub fn ccursor_previous_word(text: &str, ccursor: CCursor) -> CCursor {
     let rest = &text[..byte_index_from_char_index(text, ccursor.index)];
     CCursor {
-        index: ccursor.index - word_step(rest.chars().rev()),
+        index: before_emoji(text, ccursor.index - word_step(rest.chars().rev())),
         prefer_next_row: true,
     }
 }

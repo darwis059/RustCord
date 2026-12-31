@@ -589,6 +589,12 @@ impl Theme {
         }
     }
 
+    /// The banner of a server with neither a colour nor an icon
+    /// (--guild-profile-banner-background-default).
+    pub fn server_banner(&self) -> Color32 {
+        if self.light { rgb(0x70717a) } else { self.bg_tertiary.to_opaque() }
+    }
+
     /// Discord's scrollbar thumb (--scrollbar-auto-thumb: hsl(234 4.7% 42%),
     /// mixed toward a client theme's base like the surfaces are).
     pub fn scrollbar_thumb(&self) -> Color32 {
@@ -2548,6 +2554,137 @@ mod tests {
         let galley = fonts.layout_job(LayoutJob::single_section("Hello, world".into(), TextFormat::default()));
         assert!(galley.rows[0].glyphs.iter().all(|g| g.bidi_level == 0));
         assert!(galley.rows[0].glyphs.windows(2).all(|w| w[0].pos.x < w[1].pos.x));
+    }
+
+    /// An emoji is one character to the mouse and the keyboard, whatever it is
+    /// written with: a cursor has two places around it and none inside.
+    #[test]
+    fn an_emoji_is_one_character() {
+        use eframe::egui::{epaint::text::cursor::CCursor, TextBuffer as _};
+        let fonts = Fonts::new(1.0, 1024, FontDefinitions::default());
+        for (text, stops) in [
+            // One of seven characters and one of two, then two flags.
+            ("a\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}\u{2764}\u{fe0f}b", vec![0, 1, 8, 10, 11]),
+            ("\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}", vec![0, 2, 4]),
+            // Hands that are only an emoji with a skin tone behind them.
+            ("a\u{270c}\u{1f3fd}\u{261d}\u{1f3ff}b", vec![0, 1, 3, 5, 6]),
+            // Between Hebrew letters: it starts on its right.
+            ("\u{5d0}\u{1f468}\u{200d}\u{1f469}\u{5d1}", vec![0, 1, 4, 5]),
+        ] {
+            let galley = fonts.layout_job(LayoutJob::single_section(text.into(), TextFormat::default()));
+            let row = &galley.rows[0];
+            let at = |i| galley.from_ccursor(CCursor::new(i));
+            for side in stops.windows(2) {
+                let (before, after) = (row.x_offset(side[0]), row.x_offset(side[1]));
+                assert!((after - before).abs() > 4.0, "{text}, {side:?}: no room");
+                // A click goes to the nearer side.
+                let inward = (after - before).signum();
+                assert_eq!((row.char_at(before + inward), row.char_at(after - inward)), (side[0], side[1]), "{text}");
+                assert_eq!(galley.cursor_right_one_character(&at(side[0])).ccursor.index, side[1], "{text}");
+                assert_eq!(galley.cursor_left_one_character(&at(side[1])).ccursor.index, side[0], "{text}");
+                let rest: String = text.chars().enumerate().filter(|(i, _)| !(side[0]..side[1]).contains(i)).map(|(_, c)| c).collect();
+                let (mut backspace, mut delete) = (text.to_string(), text.to_string());
+                assert_eq!(backspace.delete_previous_char(CCursor::new(side[1])).index, side[0]);
+                assert_eq!(delete.delete_next_char(CCursor::new(side[0])).index, side[0]);
+                assert_eq!((backspace, delete), (rest.clone(), rest));
+            }
+        }
+        // A joiner with nothing to join takes no line break or letter with it.
+        for (after, left) in [("\n", ""), ("x", "")] {
+            let mut text = format!("\u{1f44d}\u{200d}{after}");
+            assert_eq!(text.delete_previous_char(CCursor::new(3)).index, 2);
+            assert_eq!(text, format!("\u{1f44d}\u{200d}{left}"));
+        }
+    }
+
+    /// The up and down arrows stop beside an emoji as well, where the same
+    /// column or x of the other row is inside one.
+    #[test]
+    fn up_and_down_stop_beside_an_emoji() {
+        use eframe::egui::epaint::{emoji::emoji_at, text::cursor::CCursor};
+        let fonts = Fonts::new(1.0, 1024, FontDefinitions::default());
+        let layout = |text: &str| fonts.layout_job(LayoutJob::single_section(text.into(), TextFormat::default()));
+        let galley = layout("x\n\u{1f1e9}\u{1f1ea}");
+        assert_eq!(galley.cursor_down_one_row(&galley.from_ccursor(CCursor::new(1))).ccursor.index, 2);
+        let galley = layout("\u{1f1e9}\u{1f1ea}\nx");
+        assert_eq!(galley.cursor_up_one_row(&galley.from_ccursor(CCursor::new(4))).ccursor.index, 0);
+        let text = "ab\u{1f1e9}\u{1f1ea}cde\n\u{1f468}\u{200d}\u{1f469}\u{1f467}xyz\nw\u{270c}\u{1f3fd}\u{2764}\u{fe0f}";
+        let galley = layout(text);
+        for i in 0..=text.chars().count() {
+            let from = galley.from_ccursor(CCursor::new(i));
+            for to in [galley.cursor_up_one_row(&from), galley.cursor_down_one_row(&from)] {
+                let to = to.ccursor.index;
+                assert!(emoji_at(text, to).is_none_or(|emoji| emoji.start == to), "from {i} to {to}");
+            }
+        }
+    }
+
+    /// The same for text drawn as one picture (a custom emoji in the message
+    /// box), which never breaks over two rows either.
+    #[test]
+    fn a_picture_in_text_is_one_character() {
+        for (before, zoom) in ["some words ", "word"].into_iter().flat_map(|b| [0.75, 1.0, 1.1, 1.25, 1.5].map(|z| (b, z))) {
+            let fonts = Fonts::new(zoom, 1024, FontDefinitions::default());
+            let mut job = LayoutJob::default();
+            job.append(before, 0.0, TextFormat::default());
+            job.append("<:smile_a:123>", 0.0, TextFormat { picture: 22.0, ..Default::default() });
+            job.append("and more.", 0.0, TextFormat::default());
+            let first = before.len();
+            let end = first + "<:smile_a:123>".len();
+            for width in (40..=240).step_by(4) {
+                job.wrap.max_width = width as f32;
+                let galley = fonts.layout_job(job.clone());
+                let mut start = 0;
+                for row in &galley.rows {
+                    let next = start + row.glyphs.len();
+                    assert!(next <= first || end <= next, "{before:?} breaks inside at {width}, zoom {zoom}");
+                    if (start..next).contains(&first) {
+                        let left = row.x_offset(first - start);
+                        assert_eq!(row.glyphs[end - 1 - start].max_x(), left + 22.0);
+                        assert_eq!((row.char_at(left + 1.0), row.char_at(left + 21.0)), (first - start, end - start));
+                    }
+                    start = next;
+                }
+                assert_eq!(start, job.text.len());
+            }
+        }
+        // Seven that fill the row to the last point.
+        let one = "<:smile:123>";
+        let mut job = LayoutJob::default();
+        for _ in 0..7 {
+            job.append(one, 0.0, TextFormat { picture: 22.0, ..Default::default() });
+        }
+        job.wrap.max_width = 154.0;
+        for zoom in [0.75, 1.0, 1.1, 1.25, 1.5] {
+            let galley = Fonts::new(zoom, 1024, FontDefinitions::default()).layout_job(job.clone());
+            assert!(galley.rows.iter().all(|row| row.glyphs.len() % one.len() == 0), "zoom {zoom}");
+        }
+        // Between Hebrew letters its brackets aren't drawn turned round, with
+        // a width of their own.
+        let mut job = LayoutJob::default();
+        job.append("\u{5d0}", 0.0, TextFormat::default());
+        job.append("<:12:123>", 0.0, TextFormat { picture: 22.0, ..Default::default() });
+        job.append("\u{5d1}", 0.0, TextFormat::default());
+        let galley = Fonts::new(1.0, 1024, FontDefinitions::default()).layout_job(job);
+        let widths = galley.rows[0].glyphs.iter().filter(|g| g.section_index == 1).map(|g| g.advance_width);
+        assert_eq!(widths.sum::<f32>(), 22.0);
+    }
+
+    /// A word taken with a double-click or Ctrl and an arrow ends beside an
+    /// emoji, not between its characters (these start with punctuation).
+    #[test]
+    fn a_word_ends_beside_an_emoji() {
+        use eframe::egui::{epaint::text::cursor::CCursor, text_selection::text_cursor_state::*};
+        let text = "hi \u{203c}\u{fe0f} #\u{fe0f}\u{20e3} you";
+        for (at, word) in [(0, 0..2), (3, 3..5), (4, 3..5), (6, 6..9), (7, 6..9), (8, 6..9), (10, 10..13)] {
+            let [start, end] = select_word_at(text, CCursor::new(at)).sorted();
+            assert_eq!(start.index..end.index, word, "at {at}");
+        }
+        let inside = |i| (4..5).contains(&i) || (7..9).contains(&i);
+        for i in 0..=text.chars().count() {
+            assert!(!inside(ccursor_next_word(text, CCursor::new(i)).index), "next from {i}");
+            assert!(!inside(ccursor_previous_word(text, CCursor::new(i)).index), "previous from {i}");
+        }
     }
 
     /// A font a theme names is drawn in front of RustCord's, its own bold

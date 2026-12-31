@@ -773,6 +773,9 @@ pub fn install(ctx: &egui::Context) {
                     decode_apng(&bytes, decode_limits_within(&key, EFFECT_MAX))
                 } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
                     decode_webp(&bytes, decode_limits_within(&key, EFFECT_MAX))
+                } else if bytes.starts_with(b"\xff\xd8\xff") {
+                    // (A JPEG: a USRBG banner that doesn't move.)
+                    Err("a still picture".into())
                 } else {
                     decode_mp4(&bytes, decode_limits(&key))
                 }
@@ -1826,6 +1829,15 @@ unsafe fn why_no_pictures(reader: &windows::Win32::Media::MediaFoundation::IMFSo
     format!("{NO_DECODER}{}", format_name(format.to_le_bytes()))
 }
 
+/// [`FrameRows::turns`] of the pictures `reader` gives: Windows reads it from
+/// the file, and leaves the turning to whoever shows them.
+#[cfg(windows)]
+unsafe fn quarter_turns(reader: &windows::Win32::Media::MediaFoundation::IMFSourceReader, stream: u32) -> u8 {
+    use windows::Win32::Media::MediaFoundation::MF_MT_VIDEO_ROTATION;
+    let degrees = reader.GetCurrentMediaType(stream).and_then(|t| t.GetUINT32(&MF_MT_VIDEO_ROTATION));
+    degrees.map_or(0, |degrees| (degrees / 90 % 4) as u8)
+}
+
 /// The name of the video format with this four-letter code.
 #[cfg(windows)]
 fn format_name(code: [u8; 4]) -> String {
@@ -1974,6 +1986,7 @@ fn read_frames<Picture>(
             // all the same: by the standard's numbers.)
             let nv12 = layout.7.is_some();
             let (mut w, mut h, mut stride, mut ax, mut ay, mut aw, mut ah, mut yuv) = layout;
+            let turns = quarter_turns(&reader, stream_ix);
             if matches!(src, MediaSrc::Bytes(_)) {
                 limit_decoder_threads(&reader, stream_ix, (w, h));
             }
@@ -2050,7 +2063,7 @@ fn read_frames<Picture>(
                     };
                     let own = |y: usize, out: &mut [u8]| out.copy_from_slice(&line(nv12_line(y), w)[ax..ax + aw]);
                     // (Locked until `scale` is done.)
-                    let img = scale(&FrameRows { size: [aw, ah], at: ts, row: &row, nv12: colors.map(|colors| Nv12 { colors, row: &own }) });
+                    let img = scale(&FrameRows { size: [aw, ah], turns, at: ts, row: &row, nv12: colors.map(|colors| Nv12 { colors, row: &own }) });
                     let _ = b2.Unlock2D();
                     img
                 } else {
@@ -2083,7 +2096,7 @@ fn read_frames<Picture>(
                     let own = |y: usize, out: &mut [u8]| out.copy_from_slice(&line(nv12_line(y), w)[ax..ax + aw]);
                     // (Not for one that has less than it should.)
                     let colors = colors.filter(|_| line(nv12_line(ah / 2 * 3 - 1), w).len() == w);
-                    let img = scale(&FrameRows { size: [aw, ah], at: ts, row: &row, nv12: colors.map(|colors| Nv12 { colors, row: &own }) });
+                    let img = scale(&FrameRows { size: [aw, ah], turns, at: ts, row: &row, nv12: colors.map(|colors| Nv12 { colors, row: &own }) });
                     let _ = buf.Unlock();
                     img
                 };
@@ -2387,8 +2400,16 @@ impl GstSource {
         app_sink.set_property("enable-last-sample", false);
         let pipeline = gstreamer::Pipeline::new();
         let fail = || "GStreamer couldn't build the playback pipeline".to_string();
-        pipeline.add_many([&decode, &queue, &convert, &capsfilter, &app_sink]).map_err(|_| fail())?;
-        gstreamer::Element::link_many([&queue, &convert, &capsfilter, &app_sink]).map_err(|_| fail())?;
+        let mut chain = vec![queue.clone(), convert, capsfilter];
+        // A phone's recording lies on its side, and says so: this turns it.
+        if let (GstKind::Video, Ok(turn)) = (kind, gst_element("videoflip")) {
+            turn.set_property_from_str("video-direction", "auto");
+            chain.push(turn);
+        }
+        chain.push(app_sink.clone());
+        pipeline.add(&decode).map_err(|_| fail())?;
+        pipeline.add_many(&chain).map_err(|_| fail())?;
+        gstreamer::Element::link_many(&chain).map_err(|_| fail())?;
         // `decodebin`/`uridecodebin` expose the decoded pads as they appear:
         // link the first one of the kind being pulled (a file's other sound
         // tracks are left unplayed; unlike Windows, which reads the enabled
@@ -2564,7 +2585,8 @@ fn gst_read_frames<Picture>(
                 out[..take].copy_from_slice(from);
             }
         };
-        let img = scale(&FrameRows { size: [w, h], at: ts, row: &row, nv12: None });
+        // (Upright already, see `GstSource::start`.)
+        let img = scale(&FrameRows { size: [w, h], turns: 0, at: ts, row: &row, nv12: None });
         delivered = true;
         if !on_frame(ts, img) {
             break;
@@ -2853,16 +2875,22 @@ pub fn scale_within(w: usize, h: usize, rgba: Vec<u8>, max_w: usize, max_h: usiz
 /// copied whole first (1.6 MB a frame, two decoders at a time while the GIF
 /// picker fills).
 pub fn fit_within(frame: &FrameRows, max_w: usize, max_h: usize) -> ColorImage {
-    match shrunk_size(frame.size, max_w, max_h) {
+    let (max_w, max_h) = if frame.turns % 2 == 1 { (max_h, max_w) } else { (max_w, max_h) };
+    let lying = match shrunk_size(frame.size, max_w, max_h) {
         Some(to) => crate::net_images::rgba_into_image(to, shrink_rows(frame.size, to, frame.row)),
         None => crate::net_images::rgba_into_image(frame.size, frame.rgba()),
-    }
+    };
+    upright(lying, frame.turns)
 }
 
 /// A decoded video frame of `size` pixels, still in the decoder's memory:
 /// `row(y, out)` puts row `y` into `out` as RGBA (`out` comes zeroed).
 pub struct FrameRows<'a> {
     pub size: [usize; 2],
+    /// How many quarter turns clockwise it takes to stand upright: a phone
+    /// films the way its camera lies, and the file says how it was held.
+    /// (What this gives is upright.)
+    pub turns: u8,
     /// Its time in the video (100 ns).
     pub at: i64,
     pub row: &'a dyn Fn(usize, &mut [u8]),
@@ -2894,24 +2922,39 @@ impl FrameRows<'_> {
         if halved && (w % 4 != 0 || h % 4 != 0) {
             return None;
         }
-        let size = if halved { [w / 2, h / 2] } else { [w, h] };
+        let mut size = if halved { [w / 2, h / 2] } else { [w, h] };
         let len = size[0] * size[1] / 2 * 3;
         let free = memory.iter_mut().position(|bytes| Arc::get_mut(bytes).is_some_and(|bytes| bytes.len() == len));
         let mut bytes = free.map_or_else(|| Arc::new(vec![0; len]), |at| memory.swap_remove(at));
         let out = Arc::get_mut(&mut bytes)?;
-        if halved {
-            let (mut above, mut below) = (vec![0; w], vec![0; w]);
-            for (y, out) in out.chunks_exact_mut(size[0]).enumerate() {
-                row(2 * y, &mut above);
-                row(2 * y + 1, &mut below);
-                if y < size[1] {
-                    halve::<2, 1>(&above, &below, out);
-                } else {
-                    halve::<4, 2>(&above, &below, out);
+        let read = |out: &mut [u8]| {
+            if halved {
+                let (mut above, mut below) = (vec![0; w], vec![0; w]);
+                for (y, out) in out.chunks_exact_mut(size[0]).enumerate() {
+                    row(2 * y, &mut above);
+                    row(2 * y + 1, &mut below);
+                    if y < size[1] {
+                        halve::<2, 1>(&above, &below, out);
+                    } else {
+                        halve::<4, 2>(&above, &below, out);
+                    }
                 }
+            } else {
+                out.chunks_exact_mut(w).enumerate().for_each(|(y, out)| row(y, out));
             }
+        };
+        if self.turns == 0 {
+            read(out);
         } else {
-            out.chunks_exact_mut(w).enumerate().for_each(|(y, out)| row(y, out));
+            let mut lying = vec![0; len];
+            read(&mut lying);
+            let ((luma, chroma), (to_luma, to_chroma)) = (lying.split_at(size[0] * size[1]), out.split_at_mut(size[0] * size[1]));
+            turn(luma, size, self.turns, to_luma);
+            // (A pair of colours for every two by two.)
+            turn(chroma.as_chunks::<2>().0, size.map(|n| n / 2), self.turns, to_chroma.as_chunks_mut::<2>().0);
+            if self.turns % 2 == 1 {
+                size.reverse();
+            }
         }
         // (One being shown, one waiting, one to fill.)
         memory.truncate(2);
@@ -2919,8 +2962,13 @@ impl FrameRows<'_> {
         Some(VideoImage { size, format: VideoFormat::Nv12(*colors), bytes })
     }
 
-    /// The whole frame, RGBA.
-    pub fn rgba(&self) -> Vec<u8> {
+    /// The whole frame.
+    pub fn picture(&self) -> ColorImage {
+        upright(crate::net_images::rgba_into_image(self.size, self.rgba()), self.turns)
+    }
+
+    /// The whole frame as it lies in the decoder's memory, RGBA.
+    fn rgba(&self) -> Vec<u8> {
         let [w, h] = self.size;
         let mut rgba = vec![0u8; w * h * 4];
         for (y, out) in rgba.chunks_exact_mut(w * 4).enumerate().take(h) {
@@ -2943,7 +2991,47 @@ impl FrameRows<'_> {
         let rows = h.div_ceil(nh as usize) + 2;
         let view = RowView { frame: self, lines: std::cell::RefCell::new(vec![(usize::MAX, vec![0; w * 4]); rows]) };
         let small = image::imageops::thumbnail(&view, nw, nh);
-        Some(crate::net_images::rgba_into_image([nw as usize, nh as usize], small.into_raw()))
+        Some(upright(crate::net_images::rgba_into_image([nw as usize, nh as usize], small.into_raw()), self.turns))
+    }
+}
+
+/// `picture` after `turns` quarter turns clockwise.
+fn upright(picture: ColorImage, turns: u8) -> ColorImage {
+    if turns == 0 {
+        return picture;
+    }
+    let [w, h] = picture.size;
+    let mut pixels = vec![egui::Color32::TRANSPARENT; picture.pixels.len()];
+    turn(&picture.pixels, [w, h], turns, &mut pixels);
+    ColorImage { size: if turns % 2 == 1 { [h, w] } else { [w, h] }, pixels }
+}
+
+/// `from`, a picture `w` × `h` with its rows one after the other, turned
+/// clockwise by `turns` quarter turns into `out`.
+fn turn<T: Copy>(from: &[T], [w, h]: [usize; 2], turns: u8, out: &mut [T]) {
+    if turns.is_multiple_of(2) {
+        let half = turns % 4 == 2;
+        out.iter_mut().enumerate().for_each(|(i, out)| *out = from[if half { w * h - 1 - i } else { i }]);
+        return;
+    }
+    // A square at a time, as every pixel along a row comes from another row:
+    // that way they stay in the processor's own memory meanwhile.
+    const SIDE: usize = 32;
+    let (to_w, to_h) = (h, w);
+    for (top, left) in (0..to_h).step_by(SIDE).flat_map(|top| (0..to_w).step_by(SIDE).map(move |left| (top, left))) {
+        let run = SIDE.min(to_w - left);
+        for y in top..(top + SIDE).min(to_h) {
+            let out = &mut out[y * to_w + left..][..run];
+            if turns % 4 == 1 {
+                // Column `y`, from the bottom up.
+                let column = from[(h - left - run) * w + y..].iter().step_by(w);
+                out.iter_mut().rev().zip(column).for_each(|(out, from)| *out = *from);
+            } else {
+                // The last column but `y`, from the top down.
+                let column = from[left * w + w - 1 - y..].iter().step_by(w);
+                out.iter_mut().zip(column).for_each(|(out, from)| *out = *from);
+            }
+        }
     }
 }
 
@@ -3009,7 +3097,7 @@ fn shrink_rgba(rgba: &[u8], from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
 fn shrink_rows(from: [usize; 2], to: [usize; 2], row: &dyn Fn(usize, &mut [u8])) -> Vec<u8> {
     let ([w, h], [nw, nh]) = (from, to);
     if from == to {
-        return FrameRows { size: from, at: 0, row, nv12: None }.rgba();
+        return FrameRows { size: from, turns: 0, at: 0, row, nv12: None }.rgba();
     }
     let (columns, rows) = (triangle_taps(w, nw), triangle_taps(h, nh));
     // The input rows read lately, each kept until one `at_once` rows on
@@ -3117,6 +3205,81 @@ mod tests {
         assert!((1.0..1.1).contains(&seconds), "{seconds} s");
         assert!((0.9..1.1).contains(&(last as f64 / 10_000_000.0)), "the last block starts at {last}");
         assert!(waves.abs_diff(440) < 6, "{waves} waves");
+    }
+
+    /// #improve-rustcord: a recording from a phone lay on its side. The file
+    /// says how its pictures are turned (the matrix in `tkhd`); these have
+    /// red, green, blue and white corners, and the second one colours that
+    /// Windows' converter turns into RGB.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn videos_stand_upright() {
+        // (Where a corner is, which colours it has: red, green, blue.)
+        let corners = |[w, h]: [usize; 2], at: &dyn Fn(usize, usize) -> [u8; 3]| {
+            [(8, 8), (w - 9, 8), (8, h - 9), (w - 9, h - 9)].map(|(x, y)| at(x, y).map(|c| c > 128))
+        };
+        let (red, green, blue, white) = ([true, false, false], [false, true, false], [false, false, true], [true; 3]);
+        const ONE: i32 = 1 << 16;
+        for (matrix, size, shown) in [
+            ([ONE, 0, 0, ONE, 0, 0], [128, 96], [red, green, blue, white]),
+            ([0, ONE, -ONE, 0, 96, 0], [96, 128], [blue, red, white, green]),
+            ([-ONE, 0, 0, -ONE, 128, 96], [128, 96], [white, blue, green, red]),
+            ([0, -ONE, ONE, 0, 0, 128], [96, 128], [green, white, red, blue]),
+        ] {
+            let turned = |file: &[u8]| {
+                let mut file = file.to_vec();
+                let at = file.windows(4).position(|kind| kind == b"tkhd").unwrap() + 44;
+                for (place, value) in [0, 1, 3, 4, 6, 7].into_iter().zip(matrix) {
+                    let value = if place > 5 { value * ONE } else { value };
+                    file[at + place * 4..][..4].copy_from_slice(&value.to_be_bytes());
+                }
+                file
+            };
+            let file = turned(include_bytes!("../testdata/four-corners.mp4"));
+            let check = |img: ColorImage, how: &str| {
+                assert_eq!(img.size, size, "{how}");
+                let [w, _] = size;
+                let pixel = |x: usize, y: usize| img.pixels[y * w + x].to_array().first_chunk().copied().unwrap();
+                assert_eq!(corners(size, &pixel), shown, "{how}");
+            };
+            #[cfg(windows)]
+            for (decoder, how) in [(Decoder::Processor, "processor"), (Decoder::LowLatency, "low latency"), (Decoder::GraphicsCard, "graphics card")] {
+                let mut first = None;
+                let scale = |f: &FrameRows| (f.picture(), f.thumbnail(64), fit_within(f, 48, 48), f.video(&mut Vec::new()));
+                let result = read_frames(MediaSrc::Bytes(&file), decoder, None, &scale, &mut || None, &mut |_| {}, &mut |_, img| {
+                    first = Some(img);
+                    false
+                });
+                let Some((whole, small, fitted, own)) = first else {
+                    // (Not every PC has a graphics card that decodes.)
+                    assert!(decoder == Decoder::GraphicsCard, "{how}: {result:?}");
+                    continue;
+                };
+                check(whole, how);
+                let half = size.map(|n| n / 2);
+                assert_eq!((small.unwrap().size, fitted.size), (half, size.map(|n| n * 48 / 128)), "{how}");
+                // The decoder's own numbers: the brightest corner is white, then green, red and blue.
+                let own = own.unwrap();
+                assert_eq!(own.size, size, "{how}");
+                let luma = [(8, 8), (size[0] - 9, 8), (8, size[1] - 9), (size[0] - 9, size[1] - 9)].map(|(x, y)| own.bytes[y * size[0] + x]);
+                let rank = |of: [bool; 3]| [blue, red, green, white].iter().position(|c| *c == of).unwrap();
+                let mut order = [0, 1, 2, 3];
+                order.sort_by_key(|&i| luma[i]);
+                assert_eq!(order.map(|i| rank(shown[i])), [0, 1, 2, 3], "{how}: {luma:?}");
+                // And its colours are turned with it: blue's pair is far from grey in the first number.
+                let pairs = own.bytes[size[0] * size[1]..].as_chunks::<2>().0;
+                let bluest = shown.iter().position(|c| *c == blue).unwrap();
+                let (x, y) = [(4, 4), (half[0] - 5, 4), (4, half[1] - 5), (half[0] - 5, half[1] - 5)][bluest];
+                assert!(pairs[y * half[0] + x][0] > 200, "{how}: {:?}", pairs[y * half[0] + x]);
+            }
+            #[cfg(windows)]
+            check(mp4_first_frame(&turned(include_bytes!("../testdata/four-corners-full-range.mp4")), &|f| f.picture()).unwrap().unwrap(), "Windows' converter");
+            #[cfg(target_os = "linux")]
+            match mp4_first_frame(&file, &|f| f.picture()) {
+                Ok(first) => check(first.unwrap(), "GStreamer"),
+                Err(e) => eprintln!("skipping the Linux decode assertions: {e}"),
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -3541,11 +3704,11 @@ mod tests {
             let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(from[0] as u32, from[1] as u32, px.clone()).unwrap());
             let theirs = img.thumbnail(max, max).into_rgba8();
             let row = |y: usize, out: &mut [u8]| out.copy_from_slice(&px[y * from[0] * 4..][..from[0] * 4]);
-            let ours = FrameRows { size: from, at: 0, row: &row, nv12: None }.thumbnail(max).unwrap();
+            let ours = FrameRows { size: from, turns: 0, at: 0, row: &row, nv12: None }.thumbnail(max).unwrap();
             assert_eq!(ours.size, [theirs.width() as usize, theirs.height() as usize], "{from:?}");
             assert!(ours.pixels == crate::net_images::rgba_into_image(ours.size, theirs.into_raw()).pixels, "{from:?}");
         }
-        assert!(FrameRows { size: [256, 10], at: 0, row: &|_, _| {}, nv12: None }.thumbnail(256).is_none());
+        assert!(FrameRows { size: [256, 10], turns: 0, at: 0, row: &|_, _| {}, nv12: None }.thumbnail(256).is_none());
     }
 
     #[test]

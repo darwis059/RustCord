@@ -573,7 +573,7 @@ pub enum ServerDialog {
     DeleteChannel { channel: Id, category: bool },
 }
 
-/// What "Add a Server" asks Discord for (kept to send again after a captcha).
+/// What "Add a Server" asks Discord for.
 #[derive(Clone, Debug)]
 pub enum AddServerRequest {
     /// `POST /guilds` with this body.
@@ -691,13 +691,7 @@ pub struct AccountEdit {
     pub device_name: String,
     /// Which request the answer in flight belongs to.
     pub step: u8,
-    /// Discord asked to verify it's you: (ticket, the ways it accepts).
-    pub mfa: Option<(String, Vec<String>)>,
-    pub mfa_kind: String,
-    pub mfa_data: String,
     pub error: Option<String>,
-    /// The request to send again once verified.
-    pub pending: Option<(reqwest::Method, String, Option<serde_json::Value>)>,
 }
 
 /// RustCord-only preferences (Discord keeps these per device too).
@@ -784,6 +778,8 @@ pub struct LocalPrefs {
     /// The one-time notice offering the RustCord badge (`share_rustcord`)
     /// was answered: turned on, or dismissed.
     pub badge_offered: bool,
+    /// Settings → RAM Leaderboard: the accounts that joined it on this PC.
+    pub ram_board: Vec<crate::ram_board::Own>,
     /// The Christmas 2026 greeting was closed (`ui::christmas`).
     pub christmas_2026_seen: bool,
     /// "Show what's new after an update" (Settings → About), and the version
@@ -1091,6 +1087,7 @@ impl Default for LocalPrefs {
             // Off until switched on: it contacts RustCord's own server.
             share_rustcord: false,
             badge_offered: false,
+            ram_board: Default::default(),
             christmas_2026_seen: false,
             show_whats_new: true,
             whats_new_seen: String::new(),
@@ -1748,16 +1745,16 @@ impl RustCord {
                 .map(|e| crate::emoji::in_chosen_tone(&e).into_owned())
         };
         let mut out = String::with_capacity(text.len());
-        let mut in_code = false;
         let mut rest = text;
         while let Some(i) = rest.find([':', '`', '<']) {
             out.push_str(&rest[..i]);
             let c = rest.as_bytes()[i];
             rest = &rest[i..];
             if c == b'`' {
-                in_code = !in_code;
-                out.push('`');
-                rest = &rest[1..];
+                // (Backticks that open no code are text like any other.)
+                let len = crate::markdown::code_len(rest).unwrap_or_else(|| rest.len() - rest.trim_start_matches('`').len());
+                out.push_str(&rest[..len]);
+                rest = &rest[len..];
                 continue;
             }
             if c == b'<' {
@@ -1778,7 +1775,7 @@ impl RustCord {
             let after = &rest[1..];
             let len = after.find(':').filter(|&l| (2..=32).contains(&l));
             match len {
-                Some(l) if !in_code && after[..l].chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') => {
+                Some(l) if after[..l].chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') => {
                     match lookup(&after[..l]) {
                         Some(rep) => {
                             out.push_str(&rep);

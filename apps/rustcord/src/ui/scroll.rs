@@ -126,7 +126,7 @@ pub fn menu<R>(ui: &mut Ui, frame: Frame, rows: impl FnOnce(&mut Ui) -> R) -> In
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{pos2, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    use eframe::egui::{pos2, vec2, CentralPanel, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase};
 
     /// One frame's input; what is left of it for egui.
     fn frame(events: Vec<Event>) -> Vec<Event> {
@@ -156,5 +156,37 @@ mod tests {
         // Moving the mouse switches back (no press: nothing waits).
         assert_eq!(frame(vec![Event::PointerMoved(pos2(20.0, 20.0))]).len(), 1);
         assert!(!touch());
+    }
+
+    /// What Settings' pages do: parts that start on whole screen pixels. At
+    /// its end such a page stands still, however far the wheel turns on.
+    #[test]
+    fn a_page_stands_still_at_its_end() {
+        for zoom in [1.0, 1.1, 1.25, 1.33, 1.5] {
+            let ctx = Context::default();
+            ctx.set_zoom_factor(zoom);
+            let mut seen = Vec::new();
+            for frame in 0..160 {
+                let wheel = Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, -3.0), modifiers: Modifiers::NONE };
+                let events = if frame % 4 == 0 { vec![Event::PointerMoved(pos2(60.0, 60.0)), wheel] } else { vec![] };
+                let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 303.0))), time: Some(f64::from(frame) / 60.0), events, ..Default::default() };
+                let _ = ctx.run(raw, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let page = vertical().auto_shrink(false).show(ui, |ui| {
+                            for _ in 0..30 {
+                                let top = ui.cursor().top();
+                                ui.add_space((top * ctx.pixels_per_point()).ceil() / ctx.pixels_per_point() - top);
+                                ui.allocate_space(vec2(100.0, 20.3));
+                            }
+                            ui.min_rect().top()
+                        });
+                        seen.push((page.inner, page.state.offset.y, page.content_size.y));
+                    });
+                });
+            }
+            let (end, last) = (seen[100..].to_vec(), seen[159]);
+            assert!(last.1 > 100.0, "it scrolled: {last:?}");
+            assert!(end.iter().all(|s| (s.0 - last.0).abs() < 0.01 && (s.2 - last.2).abs() < 0.01), "at {zoom}: {end:?}");
+        }
     }
 }

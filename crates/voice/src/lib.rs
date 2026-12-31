@@ -44,7 +44,9 @@ mod audio;
 mod call_microphone;
 mod ogg_opus;
 mod ogg_writer;
+mod past_effects;
 mod capture;
+mod congestion;
 mod crypto;
 mod echo;
 mod health;
@@ -81,6 +83,7 @@ mod video_feedback;
 mod video_playout;
 mod video_receive;
 mod video_rgba;
+mod video_send;
 mod video_sps;
 mod voice_message;
 // Exercise the exact vendored HPKE SHAKE adapter (see vendor/hpke-rs/SEREIN-PATCH.md).
@@ -361,14 +364,22 @@ impl VoiceHandle {
         self.shared.update(|controls| controls.deafened = deaf);
     }
 
-    /// Per-user playback volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
-    pub fn set_user_volume(&self, user_id: u64, volume: f32) {
-        if user_id == 0 || !volume.is_finite() {
+    /// Per-user playback volume, `0.0..=5.0` (1.0 is unchanged); `None` follows
+    /// [`Self::set_default_volume`]. Non-finite values are ignored.
+    pub fn set_user_volume(&self, user_id: u64, volume: Option<f32>) {
+        if user_id == 0 || volume.is_some_and(|v| !v.is_finite()) {
             return;
         }
-        let percent = (volume.clamp(0.0, 5.0) * 100.0).round() as u16;
+        let percent = volume.map(|volume| volume_percent(volume, 5.0));
         self.shared
             .update(|controls| set_volume(&mut controls.user_volumes, user_id, percent));
+    }
+
+    /// The playback volume, `0.0..=2.0`, of everyone without one of their own.
+    pub fn set_default_volume(&self, volume: f32) {
+        if volume.is_finite() {
+            self.shared.update(|controls| controls.default_volume = volume_percent(volume, 2.0));
+        }
     }
 
     /// Outgoing voice bitrate in bit/s: the voice channel's `bitrate`, which Discord clients
@@ -549,15 +560,17 @@ fn forward(
     }
 }
 
-/// Store a playback percentage; 100% frees the slot. At most 64 users are tracked.
-fn set_volume(volumes: &mut [(u64, u16); 64], user: u64, percent: u16) {
+/// A playback volume as a percentage, at most `limit` times the original.
+fn volume_percent(volume: f32, limit: f32) -> u16 {
+    (volume.clamp(0.0, limit) * 100.0).round() as u16
+}
+
+/// Store a playback percentage; `None` gives the user's slot back (they play at the
+/// default). At most 64 users are tracked.
+fn set_volume(volumes: &mut [(u64, u16); 64], user: u64, percent: Option<u16>) {
     if let Some(slot) = volumes.iter_mut().find(|(id, _)| *id == user) {
-        *slot = if percent == 100 {
-            (0, 100)
-        } else {
-            (user, percent)
-        };
-    } else if percent != 100
+        *slot = percent.map_or((0, 100), |percent| (user, percent));
+    } else if let Some(percent) = percent
         && let Some(slot) = volumes.iter_mut().find(|(id, _)| *id == 0)
     {
         *slot = (user, percent);
@@ -775,9 +788,10 @@ pub struct ScreenSource {
     /// portal, macOS' own chooser), so the picker can't show it: see [`ScreenSource::pick`].
     pub system_picker: bool,
     /// The window is a game's (the application knows; [`screen_sources`] says no). Games
-    /// close their window and open another on the way in and out of fullscreen: the share
-    /// goes on in that one (Windows; see [`StreamHandle::followed`]). For anything else a new
-    /// window may be another document, and the share ends.
+    /// close their window and open another on the way in and out of fullscreen, and their
+    /// launcher hands over to the game itself: the share goes on in that one (Windows; see
+    /// [`StreamHandle::followed`]). For anything else a new window may be another document,
+    /// and the share ends.
     pub game: bool,
     /// What the desktop's picker approved, for as long as a clone of this source lives.
     picked: Option<screen::Pick>,
@@ -1168,6 +1182,11 @@ impl StreamHandle {
     pub fn stats(&self) -> StreamStats {
         self.inner.preview.stats.snapshot()
     }
+    /// True once for each time it turned out that what this computer plays can't be recorded,
+    /// so the stream has no sound though it was asked for.
+    pub fn lost_sound(&self) -> bool {
+        self.inner.preview.stats.no_sound.swap(false, Ordering::Relaxed)
+    }
 }
 impl Drop for StreamHandle {
     fn drop(&mut self) {
@@ -1224,6 +1243,11 @@ impl WatchHandle {
     /// "OpenH264"), frames dropped and keyframes requested from the sender.
     pub fn stats(&self) -> StreamStats {
         self.inner.output.stats.snapshot()
+    }
+    /// How large the picture is on your screen, in pixels (width times height). The one who
+    /// streams needs no more bandwidth than that takes, as in Discord.
+    pub fn shown_at(&self, pixels: u32) {
+        self.inner.output.shown.store(pixels, Ordering::Relaxed);
     }
     /// Stream audio volume, `0.0..=5.0` (1.0 is unchanged). Non-finite values are ignored.
     pub fn set_volume(&self, volume: f32) {
@@ -1530,7 +1554,7 @@ mod tests {
             // Controls after the end are harmless no-ops; disconnect is idempotent.
             handle.set_self_mute(true);
             handle.set_self_deaf(true);
-            handle.set_user_volume(5, 0.5);
+            handle.set_user_volume(5, Some(0.5));
             handle.disconnect();
             handle.disconnect();
             drop(handle);
@@ -1624,24 +1648,30 @@ mod tests {
     #[test]
     fn user_volumes_are_clamped_and_slots_reused() {
         let mut volumes = [(0, 100); 64];
-        set_volume(&mut volumes, 7, 50);
+        set_volume(&mut volumes, 7, Some(50));
         assert_eq!(volumes[0], (7, 50));
-        set_volume(&mut volumes, 7, 200);
+        set_volume(&mut volumes, 7, Some(200));
         assert_eq!(volumes[0], (7, 200));
-        set_volume(&mut volumes, 7, 100);
+        set_volume(&mut volumes, 7, Some(100));
+        assert_eq!(volumes[0], (7, 100), "100 % by choice, whatever the default");
+        set_volume(&mut volumes, 7, None);
         assert_eq!(volumes[0], (0, 100));
         for user in 1..=70 {
-            set_volume(&mut volumes, user, 10);
+            set_volume(&mut volumes, user, Some(10));
         }
         assert_eq!(volumes.iter().filter(|(id, _)| *id != 0).count(), 64);
         // The handle converts 0.0..=5.0 to percentages, clamping out-of-range values.
         let (handle, receiver) = idle_handle();
-        handle.set_user_volume(9, 6.5);
-        handle.set_user_volume(10, -1.0);
-        handle.set_user_volume(11, 0.256);
-        handle.set_user_volume(12, f32::NAN);
+        handle.set_user_volume(9, Some(6.5));
+        handle.set_user_volume(10, Some(-1.0));
+        handle.set_user_volume(11, Some(0.256));
+        handle.set_user_volume(12, Some(f32::NAN));
+        assert_eq!(receiver.borrow().default_volume, 100);
+        handle.set_default_volume(0.4);
+        handle.set_default_volume(f32::NAN);
         handle.set_self_mute(true);
         let controls = *receiver.borrow();
+        assert_eq!(controls.default_volume, 40);
         assert!(controls.user_volumes.contains(&(9, 500)));
         assert!(controls.user_volumes.contains(&(10, 0)));
         assert!(controls.user_volumes.contains(&(11, 26)));

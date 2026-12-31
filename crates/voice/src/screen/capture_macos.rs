@@ -676,6 +676,8 @@ pub(super) struct Outputs {
     pub refused: Arc<AtomicBool>,
     pub ready: Arc<AtomicBool>,
     pub audio_epoch: Arc<AtomicU64>,
+    /// Set when there is a picture and no sound for it (`Counters::no_sound`).
+    pub no_sound: Arc<AtomicBool>,
 }
 
 /// What the capture queues need to hand pictures and sound over.
@@ -983,6 +985,7 @@ impl Capture {
                     // The picture goes on without it.
                     Err(kit::ERROR_SOUND) if sound => {
                         log::warn!("go live: the sound can't be captured, sharing without it");
+                        outputs.no_sound.store(true, Ordering::Relaxed);
                         sound = false;
                     }
                     started => break started,
@@ -1112,6 +1115,7 @@ fn still(target: &Target, layout: Layout) -> Option<Surface> {
         refused: Arc::default(),
         ready: Arc::default(),
         audio_epoch: Arc::default(),
+        no_sound: Arc::default(),
     };
     let _capture = Capture::run(target, layout, outputs, None).ok()?;
     match pictures.recv_timeout(STILL_WAIT) {

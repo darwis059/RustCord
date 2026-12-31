@@ -237,11 +237,11 @@ impl RustCord {
                     });
                 let off = modal(ctx, &t, "Channel Settings", |ui| {
                     field(ui, &t, "CHANNEL NAME");
-                    super::emoji_field(ui, name, false, |e| e.desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
+                    ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
                     if is_text {
                         ui.add_space(10.0);
                         field(ui, &t, "CHANNEL TOPIC");
-                        super::emoji_field(ui, topic, true, |e| e.desired_width(f32::INFINITY).desired_rows(3).char_limit(1024).hint_text(tr("Let everyone know how to use this channel!")));
+                        ui.add(egui::TextEdit::multiline(topic).desired_width(f32::INFINITY).desired_rows(3).char_limit(1024).hint_text(tr("Let everyone know how to use this channel!")));
                         ui.add_space(10.0);
                         field(ui, &t, "SLOWMODE");
                         // (A value set elsewhere that isn't one of the stops shows as seconds.)
@@ -486,11 +486,10 @@ fn create_channel_dialog(
                                 }
                                 ui.add_space(6.0);
                             }
-                            // (Emoji in it show as pictures; Discord's button for
-                            // them is at the end.)
+                            // (Discord's emoji button is at the end.)
                             let hint = if category { tr("New Category") } else if *kind == 2 { tr("New Voice Channel") } else { tr("new-channel") };
                             let w = ui.available_width() - 28.0;
-                            let r = super::emoji_text_edit(ui, name, false, FontId::proportional(16.0), t.text_normal, |edit| edit.id(id).frame(false).desired_width(w).char_limit(100).hint_text(hint)).response;
+                            let r = ui.add(egui::TextEdit::singleline(name).id(id).frame(false).font(FontId::proportional(16.0)).text_color(t.text_normal).desired_width(w).char_limit(100).hint_text(hint));
                             if !focused && name.is_empty() && !picking {
                                 r.request_focus();
                             }

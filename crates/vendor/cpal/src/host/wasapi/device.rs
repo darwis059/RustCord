@@ -84,6 +84,8 @@ pub struct Device {
     /// We cache an uninitialized `IAudioClient` so that we can call functions from it without
     /// having to create/destroy audio clients all the time.
     future_audio_client: Arc<Mutex<Option<IAudioClientWrapper>>>, // TODO: add NonZero around the ptr
+    /// RustCord: without the sound effects set up for it in Windows ("raw").
+    bare: bool,
 }
 
 impl DeviceTrait for Device {
@@ -555,6 +557,7 @@ impl Device {
         Device {
             device: DeviceHandle::Specific(device),
             future_audio_client: Arc::new(Mutex::new(None)),
+            bare: false,
         }
     }
 
@@ -562,6 +565,7 @@ impl Device {
         Device {
             device: DeviceHandle::DefaultOutput,
             future_audio_client: Arc::new(Mutex::new(None)),
+            bare: false,
         }
     }
 
@@ -569,6 +573,17 @@ impl Device {
         Device {
             device: DeviceHandle::DefaultInput,
             future_audio_client: Arc::new(Mutex::new(None)),
+            bare: false,
+        }
+    }
+
+    /// RustCord: the same device without the sound effects its maker or Windows adds. Opening it
+    /// fails where Windows can't leave them out.
+    pub fn without_effects(&self) -> Self {
+        Device {
+            device: self.device.clone(),
+            future_audio_client: Arc::new(Mutex::new(None)),
+            bare: true,
         }
     }
 
@@ -630,6 +645,22 @@ impl Device {
                 }
             }
         };
+
+        if self.bare {
+            let properties = Audio::AudioClientProperties {
+                cbSize: mem::size_of::<Audio::AudioClientProperties>() as u32,
+                Options: Audio::AUDCLNT_STREAMOPTIONS_RAW,
+                ..Default::default()
+            };
+            // SAFETY: the client isn't initialized yet, and `properties` outlives the call.
+            unsafe {
+                audio_client
+                    .client
+                    .cast::<Audio::IAudioClient2>()
+                    .and_then(|client| client.SetClientProperties(&properties))
+                    .context("No sound without effects")?;
+            }
+        }
 
         *lock = Some(audio_client);
         Ok(lock)
