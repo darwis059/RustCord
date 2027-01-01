@@ -3339,6 +3339,13 @@ impl RustCord {
                 if let Some(v) = toggle_row(ui, t, "Use Windows' Title Bar", "Show Windows' own title bar and window frame instead of RustCord's. Some older graphics drivers draw RustCord's out of place (a black bar at the top, clicks landing below the pointer); RustCord switches by itself when it sees that.", self.native_frame) {
                     self.set_windows_title_bar(ui.ctx(), v);
                 }
+                if let Some(v) = toggle_row(ui, t, "Draw with OpenGL", "The older way of drawing RustCord's windows. It takes more of your PC, but helps with graphics drivers that turn pictures and text into scrambled shapes.", self.prefs.opengl) {
+                    self.prefs.opengl = v;
+                    self.save_prefs();
+                }
+                if self.prefs.opengl != self.started_with_opengl && button_row(ui, t, "Restart RustCord to see it.", "", "Restart", ButtonKind::Primary) {
+                    self.restart(ui.ctx());
+                }
             }
         }
         let desc = if cfg!(target_os = "linux") {
@@ -4859,7 +4866,7 @@ impl RustCord {
             self.prefs.debug_logging = v;
             self.save_prefs();
         }
-        if button_row(ui, t, "Log files", "This run's log, and the one before it.", "Open Folder", ButtonKind::Secondary) {
+        if button_row(ui, t, "Log files", "This run's log, and those of the five before it.", "Open Folder", ButtonKind::Secondary) {
             if let Some(dir) = crate::diagnostics::log_path().and_then(|p| p.parent()) {
                 open_folder(dir);
             }
